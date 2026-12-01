@@ -645,3 +645,31 @@ async fn an_emoji_sticks_to_the_message_and_the_same_call_takes_it_off() {
     assert_eq!(react(c.clone(), w, "🎉").await.status(), 404);
     assert_eq!(react(b.clone(), w, "🎉").await.status(), 204);
 }
+
+#[tokio::test]
+async fn a_sealed_login_is_handed_over_once_and_needs_no_login() {
+    let svc = start().await;
+    let id = "AbCdEfGhIjKlMnOpQrStUv"; // 22 characters
+    let url = format!("{}/pair/{id}", svc.base);
+    // Nothing yet: the one who waits is told so.
+    assert_eq!(svc.http.get(&url).send().await.unwrap().status(), 404);
+    // Sent without any session.
+    assert_eq!(svc.http.put(&url).body(vec![1u8, 2, 3, 4]).send().await.unwrap().status(), 204);
+    // Nobody can overwrite it.
+    assert_eq!(svc.http.put(&url).body(vec![9u8]).send().await.unwrap().status(), 409);
+    // The first read gets the bytes, the second finds nothing.
+    let got = svc.http.get(&url).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().as_ref(), &[1u8, 2, 3, 4]);
+    assert_eq!(svc.http.get(&url).send().await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn a_pairing_refuses_bad_ids_and_sizes() {
+    let svc = start().await;
+    assert_eq!(svc.http.put(format!("{}/pair/short", svc.base)).body(vec![1u8]).send().await.unwrap().status(), 400);
+    assert_eq!(svc.http.get(format!("{}/pair/not*a*valid*id*here!!", svc.base)).send().await.unwrap().status(), 400);
+    let id = "ZyXwVuTsRqPoNmLkJiHgFe";
+    assert_eq!(svc.http.put(format!("{}/pair/{id}", svc.base)).body(Vec::<u8>::new()).send().await.unwrap().status(), 400);
+    assert_eq!(svc.http.put(format!("{}/pair/{id}", svc.base)).body(vec![0u8; 4096]).send().await.unwrap().status(), 400);
+}

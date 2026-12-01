@@ -26,6 +26,13 @@ use tokio::sync::broadcast;
 
 const LOGIN_FAILS_MAX: u32 = 5;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+/// A pairing (one device handing its login to another, see `pair_put`) waits this long to be picked up.
+const PAIR_TTL: Duration = Duration::from_secs(5 * 60);
+/// The biggest sealed login a pairing may hold, and how many may wait at once.
+const PAIR_MAX_BLOB: usize = 2048;
+const PAIR_MAX_WAITING: usize = 256;
+/// How many pairings one address may start in a minute.
+const PAIR_PUTS_PER_MINUTE: u32 = 20;
 const MAX_NAME: usize = 128;
 const MAX_SECRET: usize = 512;
 /// The biggest picture a person may upload (the service keeps a small square PNG made from it).
@@ -86,12 +93,14 @@ pub struct AppState {
     listens: Arc<Mutex<HashMap<String, String>>>,
     /// Parties and their invitations. In memory, like presence.
     parties: Arc<Mutex<activity_core::party::Parties>>,
+    /// Sealed logins waiting to be picked up by the device that asked for them (id -> bytes, when). In memory; the service cannot read them.
+    pairs: Arc<Mutex<HashMap<String, (Vec<u8>, Instant)>>>,
 }
 
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default() }
     }
 
     fn too_many_fails(&self, who: &str) -> bool {
@@ -134,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/party/invites/{id}", axum::routing::delete(party_decline))
         .route("/activity/v1/party/leader/{user}", put(party_set_leader))
         .route("/activity/v1/party/members/{user}", axum::routing::delete(party_kick))
+        .route("/activity/v1/pair/{id}", get(pair_get).put(pair_put))
         .route("/activity/v1/health", get(health))
         .route("/activity/v1/ws", get(ws))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -271,6 +281,55 @@ fn release_listeners(state: &AppState, host: &str) {
 struct Health {
     status: &'static str,
     version: &'static str,
+}
+
+/// A pairing id: what the device that wants to sign in made up (22 characters of base64url, 128 random bits, so it cannot be guessed).
+fn good_pair_id(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Signing a device in from another one (a computer from the phone, say): the device that wants the login shows a code with a
+/// pairing id and a key; the device that has the login seals it with that key and leaves it here; the first device picks it up.
+/// No login is needed (the first device has none yet), the service sees only sealed bytes and keeps them five minutes, in memory.
+async fn pair_put(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, axum::extract::Path(id): axum::extract::Path<String>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+    if !good_pair_id(&id) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad pairing id"));
+    }
+    if body.is_empty() || body.len() > PAIR_MAX_BLOB {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad size"));
+    }
+    {
+        let mut fails = state.fails.lock().unwrap();
+        fails.retain(|_, (_, at)| at.elapsed() < LOGIN_WINDOW);
+        let e = fails.entry(format!("pair:{}", peer.ip())).or_insert((0, Instant::now()));
+        if e.0 >= PAIR_PUTS_PER_MINUTE {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a minute"));
+        }
+        e.0 += 1;
+    }
+    let mut pairs = state.pairs.lock().unwrap();
+    pairs.retain(|_, (_, at)| at.elapsed() < PAIR_TTL);
+    if pairs.contains_key(&id) {
+        return Err(ApiError(StatusCode::CONFLICT, "already sent"));
+    }
+    if pairs.len() >= PAIR_MAX_WAITING {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "too many waiting, try again in a few minutes"));
+    }
+    pairs.insert(id, (body.to_vec(), Instant::now()));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The device that wants the login asks until it is there (404 until then); it is handed over once and forgotten.
+async fn pair_get(State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<Response> {
+    if !good_pair_id(&id) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad pairing id"));
+    }
+    let mut pairs = state.pairs.lock().unwrap();
+    pairs.retain(|_, (_, at)| at.elapsed() < PAIR_TTL);
+    match pairs.remove(&id) {
+        Some((bytes, _)) => Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], bytes).into_response()),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "nothing yet")),
+    }
 }
 
 /// For load balancers and Docker health checks: no login, and nothing but the version.

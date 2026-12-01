@@ -283,6 +283,7 @@ are `{"error": "..."}` with a fitting status code.
 | `PUT/DELETE /blocks/{user}`, `GET /blocks` | Block, unblock, list. |
 | `PUT /listen/{host}`, `DELETE /listen`, `GET /listen` | Listen along with someone playing now (returns their presence); leave; who you follow along and who follows along with you. |
 | `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party sends them away. |
+| `PUT /pair/{id}` (sealed bytes as the body), `GET /pair/{id}` | **Signing a device in from another one.** No login (the device that wants the login has none yet). `id` is 22 characters of base64url that the device that wants the login made up (128 random bits). The other device seals its login with a key it got from the first one's code and puts it here (204; 400 for a bad id or a size over 2 KB; 409 if one is already waiting; 429 after 20 a minute from one address; 503 with 256 waiting); the first device asks until it is there (404 until then) and gets it once. Sealed bytes only: the service cannot read them, keeps them five minutes, in memory. |
 | `GET /ws?session=TOKEN` | WebSocket with live events (below). |
 
 Example, with a made-up user:
