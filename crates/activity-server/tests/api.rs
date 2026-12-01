@@ -26,7 +26,7 @@ struct Service {
 }
 
 async fn start_with(navidrome_url: String) -> Service {
-    let config = Config { navidrome_url, bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 3600 };
+    let config = Config { navidrome_url, bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 3600, client_ip_header: None };
     let state = AppState::new(config, SessionKey::generate(), db::open_in_memory().unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -672,4 +672,25 @@ async fn a_pairing_refuses_bad_ids_and_sizes() {
     let id = "ZyXwVuTsRqPoNmLkJiHgFe";
     assert_eq!(svc.http.put(format!("{}/pair/{id}", svc.base)).body(Vec::<u8>::new()).send().await.unwrap().status(), 400);
     assert_eq!(svc.http.put(format!("{}/pair/{id}", svc.base)).body(vec![0u8; 4096]).send().await.unwrap().status(), 400);
+}
+
+#[tokio::test]
+async fn the_pairing_limit_counts_each_client_behind_a_proxy_separately() {
+    let config = Config { navidrome_url: "http://127.0.0.1:1".into(), bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 3600, client_ip_header: Some("x-forwarded-for".into()) };
+    let state = AppState::new(config, SessionKey::generate(), db::open_in_memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let http = reqwest::Client::new();
+    let put = |n: u32, client: &str| {
+        let id = format!("{:0>22}", n);
+        http.put(format!("http://{addr}/activity/v1/pair/{id}")).header("x-forwarded-for", client).body(vec![1u8]).send()
+    };
+    // One client uses up its twenty a minute ...
+    for n in 0..20 {
+        assert_eq!(put(n, "203.0.113.7").await.unwrap().status(), 204);
+    }
+    assert_eq!(put(20, "203.0.113.7").await.unwrap().status(), 429);
+    // ... and another one, through the same proxy, is not held back by it.
+    assert_eq!(put(21, "203.0.113.8").await.unwrap().status(), 204);
 }

@@ -79,6 +79,9 @@ impl Event {
     }
 }
 
+/// Sealed logins waiting to be picked up: pairing id -> (the bytes, when they were left).
+type Pairs = HashMap<String, (Vec<u8>, Instant)>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -94,13 +97,26 @@ pub struct AppState {
     /// Parties and their invitations. In memory, like presence.
     parties: Arc<Mutex<activity_core::party::Parties>>,
     /// Sealed logins waiting to be picked up by the device that asked for them (id -> bytes, when). In memory; the service cannot read them.
-    pairs: Arc<Mutex<HashMap<String, (Vec<u8>, Instant)>>>,
+    pairs: Arc<Mutex<Pairs>>,
 }
 
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
         AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default() }
+    }
+
+    /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
+    /// wrong logins and on pairings would be one shared limit for everybody: when `CLIENT_IP_HEADER` names the header the proxy
+    /// fills in, and the connection comes from this machine or the private network (the proxy), that header's address is used.
+    fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> std::net::IpAddr {
+        let from_proxy = match peer.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        };
+        let named = self.config.client_ip_header.as_deref().filter(|_| from_proxy).and_then(|h| headers.get(h)).and_then(|v| v.to_str().ok());
+        // `X-Forwarded-For` is a list: the proxy adds the address it saw last, so the last one is the one to trust.
+        named.and_then(|v| v.rsplit(',').next()).and_then(|v| v.trim().parse().ok()).unwrap_or(peer.ip())
     }
 
     fn too_many_fails(&self, who: &str) -> bool {
@@ -191,7 +207,7 @@ struct LoginResponse {
     expires_at: u64,
 }
 
-async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(req): Json<LoginRequest>) -> ApiResult<Json<LoginResponse>> {
+async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(req): Json<LoginRequest>) -> ApiResult<Json<LoginResponse>> {
     let user = req.user.trim().to_string();
     if user.is_empty() || user.chars().count() > MAX_NAME || user.chars().any(|c| c.is_control()) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad user name"));
@@ -205,7 +221,7 @@ async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
         (None, None, Some(p)) if !p.is_empty() => Credentials::Password(p),
         _ => return Err(ApiError(StatusCode::BAD_REQUEST, "send token and salt, or a password")),
     };
-    let (ip_key, user_key) = (format!("ip:{}", peer.ip()), format!("user:{}", user.to_lowercase()));
+    let (ip_key, user_key) = (format!("ip:{}", state.client_ip(peer, &headers)), format!("user:{}", user.to_lowercase()));
     if state.too_many_fails(&ip_key) || state.too_many_fails(&user_key) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a minute"));
     }
@@ -291,7 +307,7 @@ fn good_pair_id(id: &str) -> bool {
 /// Signing a device in from another one (a computer from the phone, say): the device that wants the login shows a code with a
 /// pairing id and a key; the device that has the login seals it with that key and leaves it here; the first device picks it up.
 /// No login is needed (the first device has none yet), the service sees only sealed bytes and keeps them five minutes, in memory.
-async fn pair_put(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, axum::extract::Path(id): axum::extract::Path<String>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+async fn pair_put(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
     if !good_pair_id(&id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad pairing id"));
     }
@@ -301,7 +317,7 @@ async fn pair_put(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<
     {
         let mut fails = state.fails.lock().unwrap();
         fails.retain(|_, (_, at)| at.elapsed() < LOGIN_WINDOW);
-        let e = fails.entry(format!("pair:{}", peer.ip())).or_insert((0, Instant::now()));
+        let e = fails.entry(format!("pair:{}", state.client_ip(peer, &headers))).or_insert((0, Instant::now()));
         if e.0 >= PAIR_PUTS_PER_MINUTE {
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a minute"));
         }

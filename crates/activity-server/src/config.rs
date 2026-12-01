@@ -7,6 +7,10 @@ pub struct Config {
     pub bind: String,
     pub data_dir: PathBuf,
     pub session_ttl_secs: u64,
+    /// The request header that carries the real address of the client when a reverse proxy (or Cloudflare) is in front, e.g.
+    /// `CF-Connecting-IP` or `X-Forwarded-For`. Used only for requests that come from this machine or the private network (the
+    /// proxy); unset = the address of the connection itself.
+    pub client_ip_header: Option<String>,
 }
 
 impl Config {
@@ -21,6 +25,7 @@ impl Config {
             bind: std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:4540".into()),
             data_dir: std::env::var("DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("data")),
             session_ttl_secs: 12 * 3600,
+            client_ip_header: std::env::var("CLIENT_IP_HEADER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()),
         })
     }
 

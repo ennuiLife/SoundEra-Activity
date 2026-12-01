@@ -147,6 +147,7 @@ Everything is set with environment variables.
 |---|---|---|
 | `NAVIDROME_URL` | *(required)* | Where your Navidrome (or OpenSubsonic server) listens, as this machine sees it, e.g. `http://127.0.0.1:4533` or `https://music.example.com`. Plain `http://` to another machine is warned about. |
 | `BIND` | `127.0.0.1:4540` | Address and port to listen on. Leave it on the local address when a proxy is in front; the Docker image uses `0.0.0.0:4540` inside the container. |
+| `CLIENT_IP_HEADER` | (none) | The header your proxy fills in with the real address of the client, for example `CF-Connecting-IP` (Cloudflare) or `X-Forwarded-For`. Without it, every request seems to come from the proxy, so the limits on wrong logins and on pairings are shared by everybody. It is only believed on connections from this machine or the private network, so set it only when the proxy is the one that sets it (Cloudflare and Caddy overwrite it; with nginx use `real_ip`). |
 | `DATA_DIR` | `data` | Where the database (`activity.db`: follows, blocks, chat) and the session key (`session.key`) live. Created with owner-only permissions. |
 | `RUST_LOG` | `info` | Log level, for example `debug` or `soundera_activity=debug`. Logs never contain passwords, tokens or full addresses. |
 | `UPDATE_CHECK` | on | Set to `off` to stop the daily look for a newer version (the only time the service contacts GitHub). |
