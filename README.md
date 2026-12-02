@@ -39,6 +39,7 @@ SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity
 | **Profiles** | Each person can share a small summary (plays, liked songs and playlists counts, top five artists and genres) so others can open their profile. Nothing else about the library is sent. Switching sharing off removes it. |
 | **Blocking** | Block someone: you stop seeing their presence, reactions and chat, they stop seeing yours, follows end, and listening along ends. They are not told. |
 | **Listen together** | Join someone who is playing: you get their song and position to start in step, they are told you joined, and you are let go when they stop. |
+| **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and SoundEra to match). |
 
 What it does **not** do: stream or store music, scan libraries, or show a web page. It is only the social layer.
 
@@ -188,7 +189,7 @@ What the service **sees and keeps**:
 | | |
 |---|---|
 | Sees, never keeps | Your Navidrome token and salt, once, at sign-in. |
-| Keeps in memory only | What each person plays now (forgotten after 90 seconds without an update, and on restart), who listens along with whom, parties and their invitations. |
+| Keeps in memory only | What each person plays now (forgotten after 90 seconds without an update, and on restart), who listens along with whom, parties and their invitations; your own devices (their names and what they play) and, for at most 30 seconds, a queue one of them hands to another. |
 | Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages and replies (2 days), reactions (as received), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). |
 | Never has | Passwords, your music library, file names, IP addresses in the database. |
 
@@ -276,7 +277,7 @@ are `{"error": "..."}` with a fitting status code.
 | `GET /health` | No login. `{"status":"ok","version":"..."}`. |
 | `POST /login` `{user, token, salt}` or `{user, password}` | Navidrome confirms it; returns `{session, expires_at}`. 401 if refused, 429 after too many wrong tries, 502 if Navidrome is unreachable. |
 | `GET /me`, `PUT /me/settings` `{share_presence}` | Your state. Switching sharing off removes your presence at once. |
-| `PUT /presence`, `DELETE /presence`, `GET /presence` | Send what you play (every 15 s; an entry expires after 90 s), end it, read everyone else's. |
+| `PUT /presence`, `DELETE /presence?device_id=`, `GET /presence` | Send what you play (every 15 s; an entry expires after 90 s), end it, read everyone else's. A paused device does not replace another device of the same user that plays. |
 | `GET /follows`, `PUT/DELETE /follows/{user}`, `GET /feed` | Who you follow and who follows you; follow or stop; what the people you follow play now. |
 | `POST /reactions` `{to, song_id, kind}`, `GET /reactions` | `kind` is `like`, `fire`, `sad` or `laugh`. The person must be playing `song_id` now (409 otherwise). The inbox lists the last 7 days. |
 | `GET /chat?after=ID&limit=N`, `POST /chat` `{body, reply_to?}`, `DELETE /chat/{id}` | The room. `reply_to` is the id of the message answered (400 if it is gone); a reply carries `reply: {id, from, body}` with the first 120 characters (`from` and `body` are `null` once the original was deleted). Only the writer can delete (404 otherwise). |
@@ -286,6 +287,8 @@ are `{"error": "..."}` with a fitting status code.
 | `PUT /listen/{host}`, `DELETE /listen`, `GET /listen` | Listen along with someone playing now (returns their presence); leave; who you follow along and who follows along with you. |
 | `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party sends them away. |
 | `PUT /pair/{id}` (sealed bytes as the body), `GET /pair/{id}` | **Signing a device in from another one.** No login (the device that wants the login has none yet). `id` is 22 characters of base64url that the device that wants the login made up (128 random bits). The other device seals its login with a key it got from the first one's code and puts it here (204; 400 for a bad id or a size over 2 KB; 409 if one is already waiting; 429 after 20 a minute from one address; 503 with 256 waiting); the first device asks until it is there (404 until then) and gets it once. Sealed bytes only: the service cannot read them, keeps them five minutes, in memory. |
+| `GET /devices`, `PUT/DELETE /devices/{id}` `{name, kind: "computer"\|"phone", now?}` | **Your own devices** (of the signed-in user only). A device tells about itself and is listed while it was heard of in the last 40 s; at most 10. |
+| `GET /devices/{id}/inbox?wait=25`, `POST /devices/{id}/inbox` | Wait for what is left for a device (`{command}` or null; 404 until the device told about itself), or leave a command: `{kind: "play", from, songs[], index, position_ms, playing}` (at most 200 songs) or `{kind: "pull", from}`. 404 if that device is not online; a command lives 30 s and is handed over once. |
 | `GET /ws?session=TOKEN` | WebSocket with live events (below). |
 
 Example, with a made-up user:

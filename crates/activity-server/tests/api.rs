@@ -694,3 +694,41 @@ async fn the_pairing_limit_counts_each_client_behind_a_proxy_separately() {
     // ... and another one, through the same proxy, is not held back by it.
     assert_eq!(put(21, "203.0.113.8").await.unwrap().status(), 204);
 }
+
+#[tokio::test]
+async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
+    let s = start().await;
+    let (alice, bob) = (s.login("alice").await, s.login("bob").await);
+    let url = |p: &str| format!("{}/{p}", s.base);
+    for (id, kind) in [("desk-0001", "computer"), ("phone-001", "phone")] {
+        let r = s.http.put(url(&format!("devices/{id}"))).bearer_auth(&alice).json(&json!({"kind": kind})).send().await.unwrap();
+        assert_eq!(r.status(), 204);
+    }
+    let mine: Vec<Value> = s.http.get(url("devices")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mine.len(), 2);
+    let theirs: Vec<Value> = s.http.get(url("devices")).bearer_auth(&bob).send().await.unwrap().json().await.unwrap();
+    assert!(theirs.is_empty());
+
+    let play = json!({"kind": "play", "from": "phone-001", "songs": [{"id": "s1", "title": "One"}], "index": 0, "position_ms": 1500, "playing": true});
+    let denied = s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&bob).json(&play).send().await.unwrap();
+    assert_eq!(denied.status(), 404, "another user's device is not there");
+
+    // The computer waits; what the phone leaves arrives at once.
+    let (http, waiting_url, session) = (s.http.clone(), url("devices/desk-0001/inbox?wait=20"), alice.clone());
+    let waiting = tokio::spawn(async move { http.get(waiting_url).bearer_auth(session).send().await.unwrap().json::<Value>().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let r = s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&play).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let got = waiting.await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(got["command"]["songs"][0]["title"], "One");
+    let empty: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+    assert!(empty["command"].is_null());
+
+    let bad = json!({"kind": "play", "from": "phone-001", "songs": [], "index": 0, "position_ms": 0, "playing": true});
+    assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&bad).send().await.unwrap().status(), 400);
+    assert_eq!(s.http.get(url("devices/never-seen/inbox")).bearer_auth(&alice).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.delete(url("devices/desk-0001")).bearer_auth(&alice).send().await.unwrap().status(), 204);
+    assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&play).send().await.unwrap().status(), 404);
+}

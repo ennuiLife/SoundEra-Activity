@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 /// A presence entry is dropped this long after its last update (clients send one every 15 s).
 pub const PRESENCE_TTL_MS: u64 = 90_000;
+/// How long a playing entry holds against another device of the same user that says it is paused.
+const OTHER_DEVICE_HOLD_MS: u64 = 40_000;
 const MAX_TEXT: usize = 300;
 const MAX_POSITION_MS: u64 = 10 * 24 * 3600 * 1000;
 
@@ -27,12 +29,15 @@ pub struct PresenceUpdate {
     pub state: PlayState,
     #[serde(default)]
     pub device: String,
+    /// Which of the user's devices sends this (empty from older clients).
+    #[serde(default)]
+    pub device_id: String,
 }
 
 impl PresenceUpdate {
     /// Refuse what is too long, has control characters or makes no sense. Text is only ever shown, never run.
     pub fn validate(&self) -> Result<(), &'static str> {
-        for text in [&self.song_id, &self.title, &self.artist, &self.album, &self.device] {
+        for text in [&self.song_id, &self.title, &self.artist, &self.album, &self.device, &self.device_id] {
             if text.chars().count() > MAX_TEXT {
                 return Err("a text is too long");
             }
@@ -64,7 +69,15 @@ pub struct PresenceBoard {
 }
 
 impl PresenceBoard {
+    /// One entry per user. A device that only says it is paused does not push aside another device of the same user that is
+    /// playing (after the music moved from one to the other, the quiet one keeps sending its heart-beat).
     pub fn set(&mut self, user: &str, update: PresenceUpdate, now_ms: u64) -> PresenceEntry {
+        if let Some((there, at)) = self.map.get(user) {
+            let other = !there.device_id.is_empty() && !update.device_id.is_empty() && there.device_id != update.device_id;
+            if other && update.state == PlayState::Paused && there.state == PlayState::Playing && now_ms.saturating_sub(*at) < OTHER_DEVICE_HOLD_MS {
+                return PresenceEntry { user: user.to_string(), presence: there.clone(), updated_at_ms: *at };
+            }
+        }
         self.map.insert(user.to_string(), (update.clone(), now_ms));
         PresenceEntry { user: user.to_string(), presence: update, updated_at_ms: now_ms }
     }
@@ -72,6 +85,12 @@ impl PresenceBoard {
     /// Returns whether the user had an entry.
     pub fn remove(&mut self, user: &str) -> bool {
         self.map.remove(user).is_some()
+    }
+
+    /// Removes the entry unless another of the user's devices wrote it (an empty id removes any).
+    pub fn remove_from(&mut self, user: &str, device_id: &str) -> bool {
+        let others = self.map.get(user).is_some_and(|(p, _)| !device_id.is_empty() && !p.device_id.is_empty() && p.device_id != device_id);
+        !others && self.remove(user)
     }
 
     /// Everyone else's live entries, by user name.
@@ -93,7 +112,7 @@ mod tests {
     use super::*;
 
     fn song(title: &str) -> PresenceUpdate {
-        PresenceUpdate { song_id: "s1".into(), title: title.into(), artist: "Fictional Band".into(), album: String::new(), position_ms: 1000, duration_ms: 200_000, state: PlayState::Playing, device: "Desktop".into() }
+        PresenceUpdate { song_id: "s1".into(), title: title.into(), artist: "Fictional Band".into(), album: String::new(), position_ms: 1000, duration_ms: 200_000, state: PlayState::Playing, device: "Desktop".into(), device_id: String::new() }
     }
 
     #[test]
@@ -112,6 +131,17 @@ mod tests {
         b.set("bob", song("Two"), 0);
         assert_eq!(b.visible_to("alice", PRESENCE_TTL_MS - 1).len(), 1);
         assert!(b.visible_to("alice", PRESENCE_TTL_MS).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_device_does_not_hide_the_playing_one() {
+        let mut b = PresenceBoard::default();
+        let on = |id: &str, state| PresenceUpdate { device_id: id.into(), state, ..song("One") };
+        b.set("bob", on("desk-0001", PlayState::Playing), 0);
+        assert_eq!(b.set("bob", on("phone-001", PlayState::Paused), 1000).presence.device_id, "desk-0001");
+        assert!(!b.remove_from("bob", "phone-001"));
+        assert_eq!(b.set("bob", on("phone-001", PlayState::Playing), 2000).presence.device_id, "phone-001");
+        assert!(b.remove_from("bob", "phone-001"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod db;
 pub mod navidrome;
 pub mod update;
 
+use activity_core::devices::{self, Command, DeviceBoard, DeviceInfo};
 use activity_core::{PresenceBoard, PresenceUpdate, SessionKey};
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, ConnectInfo, DefaultBodyLimit, Query, State},
@@ -79,6 +80,9 @@ impl Event {
     }
 }
 
+/// The biggest command one device may leave for another (a queue of songs with their words).
+const MAX_COMMAND_BYTES: usize = 192 * 1024;
+
 /// Sealed logins waiting to be picked up: pairing id -> (the bytes, when they were left).
 type Pairs = HashMap<String, (Vec<u8>, Instant)>;
 
@@ -98,12 +102,16 @@ pub struct AppState {
     parties: Arc<Mutex<activity_core::party::Parties>>,
     /// Sealed logins waiting to be picked up by the device that asked for them (id -> bytes, when). In memory; the service cannot read them.
     pairs: Arc<Mutex<Pairs>>,
+    /// Each user's own devices and what waits for them. In memory, like presence.
+    devices: Arc<Mutex<DeviceBoard>>,
+    /// Rings when a command was left for a device, for the requests that wait for one.
+    bell: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default() }
     }
 
     /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
@@ -160,6 +168,9 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/party/leader/{user}", put(party_set_leader))
         .route("/activity/v1/party/members/{user}", axum::routing::delete(party_kick))
         .route("/activity/v1/pair/{id}", get(pair_get).put(pair_put))
+        .route("/activity/v1/devices", get(list_devices))
+        .route("/activity/v1/devices/{id}", put(put_device).delete(delete_device))
+        .route("/activity/v1/devices/{id}/inbox", get(read_inbox).post(leave_command).layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES)))
         .route("/activity/v1/health", get(health))
         .route("/activity/v1/ws", get(ws))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -408,9 +419,91 @@ async fn put_presence(State(state): State<AppState>, headers: HeaderMap, Json(up
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_presence(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<StatusCode> {
+#[derive(Deserialize)]
+struct FromDevice {
+    #[serde(default)]
+    device_id: String,
+}
+
+async fn delete_presence(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FromDevice>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
-    end_presence(&state, &user);
+    if state.board.lock().unwrap().remove_from(&user, &q.device_id) {
+        let _ = state.events.send(Event::PresenceEnded { user: user.clone() });
+        release_listeners(&state, &user);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- A user's own devices: which are there, and "play this there". Everything is asked and answered for the signed-in user only. ----
+
+fn device_id_ok(id: &str) -> ApiResult<()> {
+    if devices::good_id(id) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::BAD_REQUEST, "bad device id"))
+    }
+}
+
+async fn put_device(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(info): Json<DeviceInfo>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    device_id_ok(&id)?;
+    info.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    state.devices.lock().unwrap().put(&user, &id, info, now_ms()).map_err(|m| ApiError(StatusCode::CONFLICT, m))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_device(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    state.devices.lock().unwrap().remove(&user, &id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<devices::Device>>> {
+    let user = authed(&state, &headers)?;
+    let list = state.devices.lock().unwrap().list(&user, now_ms());
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    #[serde(default)]
+    wait: u64,
+}
+
+#[derive(Serialize)]
+struct Inbox {
+    command: Option<Command>,
+}
+
+/// Waits up to `wait` seconds for something left for this device.
+async fn read_inbox(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Query(q): Query<InboxQuery>) -> ApiResult<Json<Inbox>> {
+    let user = authed(&state, &headers)?;
+    device_id_ok(&id)?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(devices::MAX_WAIT_SECS));
+    loop {
+        // Listen for the bell before looking, so a command left in between is not slept through.
+        let bell = state.bell.notified();
+        tokio::pin!(bell);
+        bell.as_mut().enable();
+        let found = state.devices.lock().unwrap().take(&user, &id, now_ms()).ok_or(ApiError(StatusCode::NOT_FOUND, "tell about this device first"))?;
+        if found.is_some() || tokio::time::Instant::now() >= until {
+            return Ok(Json(Inbox { command: found }));
+        }
+        tokio::select! {
+            _ = &mut bell => {}
+            _ = tokio::time::sleep_until(until) => {}
+        }
+    }
+}
+
+async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(command): Json<Command>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    device_id_ok(&id)?;
+    command.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    if !state.devices.lock().unwrap().send(&user, &id, command, now_ms()) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "that device is not there"));
+    }
+    state.bell.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
