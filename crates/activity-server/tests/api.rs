@@ -737,6 +737,14 @@ async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
     let later: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
     assert!(later["command"].is_null());
 
+    // A device that leaves while a command waits for it has taken nothing.
+    let (http, to, session, body) = (s.http.clone(), url("devices/desk-0001/inbox"), alice.clone(), play.clone());
+    let leaving = tokio::spawn(async move { http.post(to).bearer_auth(session).json(&body).send().await.unwrap().status() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(s.http.delete(url("devices/desk-0001")).bearer_auth(&alice).send().await.unwrap().status(), 204);
+    assert_eq!(leaving.await.unwrap(), 404);
+    assert_eq!(s.http.put(url("devices/desk-0001")).bearer_auth(&alice).json(&json!({"kind": "computer"})).send().await.unwrap().status(), 204);
+
     // A full queue is far bigger than the other requests may be.
     let long = "x".repeat(200);
     let songs: Vec<Value> = (0..200).map(|i| json!({"id": format!("s{i}"), "title": long, "artist": long, "album": long})).collect();

@@ -214,9 +214,9 @@ impl DeviceBoard {
         Some(Ok(slot.waiting.take().filter(|(_, at)| now_ms.saturating_sub(*at) < COMMAND_TTL_MS).map(|(c, _)| c)))
     }
 
-    /// Is something still waiting to be picked up by a device?
-    pub fn pending(&self, user: &str, id: &str) -> bool {
-        self.users.get(user).and_then(|d| d.get(id)).is_some_and(|s| s.waiting.is_some())
+    /// Is something still waiting to be picked up by a device? `None` when the device is gone (and what waited with it).
+    pub fn pending(&self, user: &str, id: &str) -> Option<bool> {
+        self.users.get(user).and_then(|d| d.get(id)).map(|s| s.waiting.is_some())
     }
 
     /// Takes back what was not picked up.
@@ -251,9 +251,9 @@ mod tests {
         assert!(!b.send("bob", "desk-0001", pull(), 1), "another user cannot reach it");
         assert!(b.list("bob", 1).is_empty());
         assert!(b.send("alice", "desk-0001", pull(), 1));
-        assert!(b.pending("alice", "desk-0001"));
+        assert_eq!(b.pending("alice", "desk-0001"), Some(true));
         assert_eq!(wait(&mut b, "alice", "desk-0001", 2), Some(Some(pull())));
-        assert!(!b.pending("alice", "desk-0001"));
+        assert_eq!(b.pending("alice", "desk-0001"), Some(false));
         assert_eq!(wait(&mut b, "alice", "desk-0001", 3), Some(None));
     }
 

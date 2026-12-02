@@ -457,6 +457,7 @@ async fn put_device(State(state): State<AppState>, headers: HeaderMap, axum::ext
 async fn delete_device(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
     state.devices.lock().unwrap().remove(&user, &id);
+    state.bell.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -523,8 +524,11 @@ async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::
         let bell = state.bell.notified();
         tokio::pin!(bell);
         bell.as_mut().enable();
-        if !state.devices.lock().unwrap().pending(&user, &id) {
-            return Ok(StatusCode::NO_CONTENT);
+        match state.devices.lock().unwrap().pending(&user, &id) {
+            Some(false) => return Ok(StatusCode::NO_CONTENT),
+            Some(true) => {}
+            // It left while this was waiting: nothing was picked up.
+            None => return Err(gone()),
         }
         if tokio::time::Instant::now() >= until {
             state.devices.lock().unwrap().withdraw(&user, &id);
