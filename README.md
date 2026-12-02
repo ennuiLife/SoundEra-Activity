@@ -87,7 +87,8 @@ docker compose up -d
 ```
 
 It listens on `127.0.0.1:4540` only (put a proxy in front, below), keeps its data in a volume, runs as an
-unprivileged user with a read-only file system, and has a health check. To build the image yourself instead:
+unprivileged user with a read-only file system, and has a health check. The image holds nothing but the program (no
+Linux distribution, no shell), so there are no system packages in it to keep patched. To build the image yourself instead:
 `docker build -t soundera-activity .`
 
 ### Option C: build it yourself

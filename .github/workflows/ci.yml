@@ -16,3 +16,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+  image:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: docker build -t activity:ci .
+      - name: The image starts, read-only as in docker-compose.yml, and says it is well
+        run: |
+          set -euo pipefail
+          docker run -d --name activity --read-only -e NAVIDROME_URL=http://127.0.0.1:1 -v activity-data:/data activity:ci
+          for _ in $(seq 1 30); do
+            if docker exec activity /usr/local/bin/soundera-activity --health; then exit 0; fi
+            sleep 1
+          done
+          docker logs activity
+          exit 1
