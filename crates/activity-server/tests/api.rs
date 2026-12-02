@@ -713,10 +713,15 @@ async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
     let denied = s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&bob).json(&play).send().await.unwrap();
     assert_eq!(denied.status(), 404, "another user's device is not there");
 
-    // The computer waits; what the phone leaves arrives at once.
-    let (http, waiting_url, session) = (s.http.clone(), url("devices/desk-0001/inbox?wait=20"), alice.clone());
-    let waiting = tokio::spawn(async move { http.get(waiting_url).bearer_auth(session).send().await.unwrap().json::<Value>().await.unwrap() });
+    // The computer waits; what the phone leaves arrives at once, and only then is the phone told it went through.
+    let waiter = |s: &Service, wait: u64| {
+        let (http, url, session) = (s.http.clone(), format!("{}/devices/desk-0001/inbox?wait={wait}", s.base), alice.clone());
+        tokio::spawn(async move { http.get(url).bearer_auth(session).send().await.unwrap().json::<Value>().await.unwrap() })
+    };
+    let old = waiter(&s, 20);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waiting = waiter(&s, 20);
+    assert!(old.await.unwrap()["command"].is_null(), "an older request ends when a newer one starts");
     let started = std::time::Instant::now();
     let r = s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&play).send().await.unwrap();
     assert_eq!(r.status(), 204);
@@ -726,14 +731,21 @@ async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
     let empty: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
     assert!(empty["command"].is_null());
 
+    // A device that is listed but not listening takes nothing: the sender hears that, and the command is taken back.
+    let r = s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&play).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let later: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+    assert!(later["command"].is_null());
+
     // A full queue is far bigger than the other requests may be.
     let long = "x".repeat(200);
     let songs: Vec<Value> = (0..200).map(|i| json!({"id": format!("s{i}"), "title": long, "artist": long, "album": long})).collect();
     let full = json!({"kind": "play", "from": "phone-001", "songs": songs, "index": 199, "position_ms": 0, "playing": true});
     assert!(serde_json::to_vec(&full).unwrap().len() > 100 * 1024);
+    let waiting = waiter(&s, 20);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&full).send().await.unwrap().status(), 204);
-    let got: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
-    assert_eq!(got["command"]["songs"].as_array().unwrap().len(), 200);
+    assert_eq!(waiting.await.unwrap()["command"]["songs"].as_array().unwrap().len(), 200);
 
     let bad = json!({"kind": "play", "from": "phone-001", "songs": [], "index": 0, "position_ms": 0, "playing": true});
     assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&bad).send().await.unwrap().status(), 400);

@@ -82,6 +82,8 @@ impl Event {
 
 /// The biggest command one device may leave for another (a queue of songs with their words).
 const MAX_COMMAND_BYTES: usize = 192 * 1024;
+/// How long leaving a command waits for the device to pick it up (a listening device does so at once).
+const PICK_UP_WAIT: Duration = Duration::from_secs(6);
 
 /// Sealed logins waiting to be picked up: pairing id -> (the bytes, when they were left).
 type Pairs = HashMap<String, (Vec<u8>, Instant)>;
@@ -480,12 +482,21 @@ async fn read_inbox(State(state): State<AppState>, headers: HeaderMap, axum::ext
     let user = authed(&state, &headers)?;
     device_id_ok(&id)?;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(devices::MAX_WAIT_SECS));
+    let unknown = || ApiError(StatusCode::NOT_FOUND, "tell about this device first");
+    let turn = state.devices.lock().unwrap().begin_wait(&user, &id, now_ms()).ok_or_else(unknown)?;
+    // An older request for this device is over.
+    state.bell.notify_waiters();
     loop {
         // Listen for the bell before looking, so a command left in between is not slept through.
         let bell = state.bell.notified();
         tokio::pin!(bell);
         bell.as_mut().enable();
-        let found = state.devices.lock().unwrap().take(&user, &id, now_ms()).ok_or(ApiError(StatusCode::NOT_FOUND, "tell about this device first"))?;
+        let found = state.devices.lock().unwrap().take(&user, &id, turn, now_ms()).ok_or_else(unknown)?;
+        let Ok(found) = found else { return Ok(Json(Inbox { command: None })) };
+        if found.is_some() {
+            // Whoever left it is waiting to hear that it was picked up.
+            state.bell.notify_waiters();
+        }
         if found.is_some() || tokio::time::Instant::now() >= until {
             return Ok(Json(Inbox { command: found }));
         }
@@ -500,11 +511,30 @@ async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::
     let user = authed(&state, &headers)?;
     device_id_ok(&id)?;
     command.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    let gone = || ApiError(StatusCode::NOT_FOUND, "that device is not there");
     if !state.devices.lock().unwrap().send(&user, &id, command, now_ms()) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "that device is not there"));
+        return Err(gone());
     }
     state.bell.notify_waiters();
-    Ok(StatusCode::NO_CONTENT)
+    // The sender stops its own music on a yes, so the answer waits until the device has really picked it up: one that was
+    // closed a moment ago is still listed, but takes nothing.
+    let until = tokio::time::Instant::now() + PICK_UP_WAIT;
+    loop {
+        let bell = state.bell.notified();
+        tokio::pin!(bell);
+        bell.as_mut().enable();
+        if !state.devices.lock().unwrap().pending(&user, &id) {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        if tokio::time::Instant::now() >= until {
+            state.devices.lock().unwrap().withdraw(&user, &id);
+            return Err(gone());
+        }
+        tokio::select! {
+            _ = &mut bell => {}
+            _ = tokio::time::sleep_until(until) => {}
+        }
+    }
 }
 
 /// Leave out people who have blocked `viewer`, or whom `viewer` has blocked.

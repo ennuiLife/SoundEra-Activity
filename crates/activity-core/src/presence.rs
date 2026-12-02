@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 /// A presence entry is dropped this long after its last update (clients send one every 15 s).
 pub const PRESENCE_TTL_MS: u64 = 90_000;
-/// How long a playing entry holds against another device of the same user that says it is paused.
+/// How long an entry holds against another device of the same user that says it is paused.
 const OTHER_DEVICE_HOLD_MS: u64 = 40_000;
 const MAX_TEXT: usize = 300;
 const MAX_POSITION_MS: u64 = 10 * 24 * 3600 * 1000;
@@ -69,12 +69,12 @@ pub struct PresenceBoard {
 }
 
 impl PresenceBoard {
-    /// One entry per user. A device that only says it is paused does not push aside another device of the same user that is
-    /// playing (after the music moved from one to the other, the quiet one keeps sending its heart-beat).
+    /// One entry per user. A device that only says it is paused does not push aside what another device of the same user
+    /// said lately (after the music moved from one to the other, the quiet one keeps sending its heart-beat).
     pub fn set(&mut self, user: &str, update: PresenceUpdate, now_ms: u64) -> PresenceEntry {
         if let Some((there, at)) = self.map.get(user) {
             let other = !there.device_id.is_empty() && !update.device_id.is_empty() && there.device_id != update.device_id;
-            if other && update.state == PlayState::Paused && there.state == PlayState::Playing && now_ms.saturating_sub(*at) < OTHER_DEVICE_HOLD_MS {
+            if other && update.state == PlayState::Paused && now_ms.saturating_sub(*at) < OTHER_DEVICE_HOLD_MS {
                 return PresenceEntry { user: user.to_string(), presence: there.clone(), updated_at_ms: *at };
             }
         }

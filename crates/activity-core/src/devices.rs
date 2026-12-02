@@ -29,6 +29,13 @@ pub struct NowOn {
     #[serde(default)]
     pub artist: String,
     pub playing: bool,
+    /// Can it be handed to another device (a song of the server, not a file of that device)?
+    #[serde(default = "yes")]
+    pub movable: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +133,8 @@ struct Slot {
     info: DeviceInfo,
     seen_ms: u64,
     waiting: Option<(Command, u64)>,
+    /// The number of the newest request waiting for this device; an older one stops waiting.
+    turn: u64,
 }
 
 #[derive(Default)]
@@ -152,7 +161,7 @@ impl DeviceBoard {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many devices");
             }
-            devices.insert(id.to_string(), Slot { info, seen_ms: now_ms, waiting: None });
+            devices.insert(id.to_string(), Slot { info, seen_ms: now_ms, waiting: None, turn: 0 });
         }
         Ok(())
     }
@@ -183,12 +192,38 @@ impl DeviceBoard {
         }
     }
 
-    /// Picks up what waits for a device, once. `None` when the device is not known (it has to tell about itself first).
-    pub fn take(&mut self, user: &str, id: &str, now_ms: u64) -> Option<Option<Command>> {
+    /// A new request starts waiting for a device: any older one is over (its app has given it up, and must not take what
+    /// is meant for the new one). `None` when the device is not known (it has to tell about itself first).
+    pub fn begin_wait(&mut self, user: &str, id: &str, now_ms: u64) -> Option<u64> {
         self.prune(now_ms);
         let slot = self.users.get_mut(user)?.get_mut(id)?;
         slot.seen_ms = now_ms;
-        Some(slot.waiting.take().filter(|(_, at)| now_ms.saturating_sub(*at) < COMMAND_TTL_MS).map(|(c, _)| c))
+        slot.turn += 1;
+        Some(slot.turn)
+    }
+
+    /// Picks up what waits for a device, once, for the request that has `turn`. `Err` when a newer request took over,
+    /// `None` when the device is not known.
+    pub fn take(&mut self, user: &str, id: &str, turn: u64, now_ms: u64) -> Option<Result<Option<Command>, ()>> {
+        self.prune(now_ms);
+        let slot = self.users.get_mut(user)?.get_mut(id)?;
+        if slot.turn != turn {
+            return Some(Err(()));
+        }
+        slot.seen_ms = now_ms;
+        Some(Ok(slot.waiting.take().filter(|(_, at)| now_ms.saturating_sub(*at) < COMMAND_TTL_MS).map(|(c, _)| c)))
+    }
+
+    /// Is something still waiting to be picked up by a device?
+    pub fn pending(&self, user: &str, id: &str) -> bool {
+        self.users.get(user).and_then(|d| d.get(id)).is_some_and(|s| s.waiting.is_some())
+    }
+
+    /// Takes back what was not picked up.
+    pub fn withdraw(&mut self, user: &str, id: &str) {
+        if let Some(slot) = self.users.get_mut(user).and_then(|d| d.get_mut(id)) {
+            slot.waiting = None;
+        }
     }
 }
 
@@ -204,6 +239,11 @@ mod tests {
         Command::Pull { from: "phone-0001".into() }
     }
 
+    fn wait(b: &mut DeviceBoard, user: &str, id: &str, now: u64) -> Option<Option<Command>> {
+        let turn = b.begin_wait(user, id, now)?;
+        b.take(user, id, turn, now)?.ok()
+    }
+
     #[test]
     fn a_command_reaches_only_the_users_own_online_device_once() {
         let mut b = DeviceBoard::default();
@@ -211,8 +251,21 @@ mod tests {
         assert!(!b.send("bob", "desk-0001", pull(), 1), "another user cannot reach it");
         assert!(b.list("bob", 1).is_empty());
         assert!(b.send("alice", "desk-0001", pull(), 1));
-        assert_eq!(b.take("alice", "desk-0001", 2), Some(Some(pull())));
-        assert_eq!(b.take("alice", "desk-0001", 3), Some(None));
+        assert!(b.pending("alice", "desk-0001"));
+        assert_eq!(wait(&mut b, "alice", "desk-0001", 2), Some(Some(pull())));
+        assert!(!b.pending("alice", "desk-0001"));
+        assert_eq!(wait(&mut b, "alice", "desk-0001", 3), Some(None));
+    }
+
+    #[test]
+    fn only_the_newest_request_picks_up() {
+        let mut b = DeviceBoard::default();
+        b.put("alice", "desk-0001", computer(), 0).unwrap();
+        let old = b.begin_wait("alice", "desk-0001", 0).unwrap();
+        let new = b.begin_wait("alice", "desk-0001", 0).unwrap();
+        b.send("alice", "desk-0001", pull(), 0);
+        assert_eq!(b.take("alice", "desk-0001", old, 1), Some(Err(())));
+        assert_eq!(b.take("alice", "desk-0001", new, 1), Some(Ok(Some(pull()))));
     }
 
     #[test]
@@ -221,9 +274,9 @@ mod tests {
         b.put("alice", "desk-0001", computer(), 0).unwrap();
         b.send("alice", "desk-0001", pull(), 0);
         b.put("alice", "desk-0001", computer(), COMMAND_TTL_MS).unwrap();
-        assert_eq!(b.take("alice", "desk-0001", COMMAND_TTL_MS), Some(None));
+        assert_eq!(wait(&mut b, "alice", "desk-0001", COMMAND_TTL_MS), Some(None));
         assert!(b.list("alice", COMMAND_TTL_MS + DEVICE_TTL_MS).is_empty());
-        assert_eq!(b.take("alice", "desk-0001", COMMAND_TTL_MS + DEVICE_TTL_MS), None);
+        assert_eq!(wait(&mut b, "alice", "desk-0001", COMMAND_TTL_MS + DEVICE_TTL_MS), None);
     }
 
     #[test]
