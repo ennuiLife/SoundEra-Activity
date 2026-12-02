@@ -726,6 +726,15 @@ async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
     let empty: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
     assert!(empty["command"].is_null());
 
+    // A full queue is far bigger than the other requests may be.
+    let long = "x".repeat(200);
+    let songs: Vec<Value> = (0..200).map(|i| json!({"id": format!("s{i}"), "title": long, "artist": long, "album": long})).collect();
+    let full = json!({"kind": "play", "from": "phone-001", "songs": songs, "index": 199, "position_ms": 0, "playing": true});
+    assert!(serde_json::to_vec(&full).unwrap().len() > 100 * 1024);
+    assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&full).send().await.unwrap().status(), 204);
+    let got: Value = s.http.get(url("devices/desk-0001/inbox")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+    assert_eq!(got["command"]["songs"].as_array().unwrap().len(), 200);
+
     let bad = json!({"kind": "play", "from": "phone-001", "songs": [], "index": 0, "position_ms": 0, "playing": true});
     assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&bad).send().await.unwrap().status(), 400);
     assert_eq!(s.http.get(url("devices/never-seen/inbox")).bearer_auth(&alice).send().await.unwrap().status(), 404);
