@@ -5,7 +5,7 @@ pub mod db;
 pub mod navidrome;
 pub mod update;
 
-use activity_core::devices::{self, Command, DeviceBoard, DeviceInfo};
+use activity_core::devices::{self, Command, Delivery, DeviceBoard, DeviceInfo};
 use activity_core::{PresenceBoard, PresenceUpdate, SessionKey};
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, ConnectInfo, DefaultBodyLimit, Query, State},
@@ -82,8 +82,8 @@ impl Event {
 
 /// The biggest command one device may leave for another (a queue of songs with their words).
 const MAX_COMMAND_BYTES: usize = 192 * 1024;
-/// How long leaving a command waits for the device to pick it up (a listening device does so at once).
-const PICK_UP_WAIT: Duration = Duration::from_secs(6);
+/// How long leaving a command waits to hear that it arrived (a listening device says so at once).
+const PICK_UP_WAIT: Duration = Duration::from_millis(devices::PICK_UP_MS);
 
 /// Sealed logins waiting to be picked up: pairing id -> (the bytes, when they were left).
 type Pairs = HashMap<String, (Vec<u8>, Instant)>;
@@ -173,6 +173,7 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/devices", get(list_devices))
         .route("/activity/v1/devices/{id}", put(put_device).delete(delete_device))
         .route("/activity/v1/devices/{id}/inbox", get(read_inbox).post(leave_command).layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES)))
+        .route("/activity/v1/devices/{id}/inbox/{ticket}", axum::routing::post(confirm_command))
         .route("/activity/v1/health", get(health))
         .route("/activity/v1/ws", get(ws))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -471,11 +472,17 @@ async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> ApiR
 struct InboxQuery {
     #[serde(default)]
     wait: u64,
+    /// The app will say that it received what it is given.
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Serialize)]
 struct Inbox {
     command: Option<Command>,
+    /// What to confirm the command with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticket: Option<u64>,
 }
 
 /// Waits up to `wait` seconds for something left for this device.
@@ -487,19 +494,23 @@ async fn read_inbox(State(state): State<AppState>, headers: HeaderMap, axum::ext
     let turn = state.devices.lock().unwrap().begin_wait(&user, &id, now_ms()).ok_or_else(unknown)?;
     // An older request for this device is over.
     state.bell.notify_waiters();
+    let empty = || Json(Inbox { command: None, ticket: None });
     loop {
         // Listen for the bell before looking, so a command left in between is not slept through.
         let bell = state.bell.notified();
         tokio::pin!(bell);
         bell.as_mut().enable();
-        let found = state.devices.lock().unwrap().take(&user, &id, turn, now_ms()).ok_or_else(unknown)?;
-        let Ok(found) = found else { return Ok(Json(Inbox { command: None })) };
-        if found.is_some() {
-            // Whoever left it is waiting to hear that it was picked up.
-            state.bell.notify_waiters();
+        let found = state.devices.lock().unwrap().take(&user, &id, turn, q.confirm, now_ms()).ok_or_else(unknown)?;
+        let Ok(found) = found else { return Ok(empty()) };
+        if let Some((ticket, command)) = found {
+            // For an app that does not confirm, whoever left it can hear now that it was picked up.
+            if !q.confirm {
+                state.bell.notify_waiters();
+            }
+            return Ok(Json(Inbox { command: Some(command), ticket: q.confirm.then_some(ticket) }));
         }
-        if found.is_some() || tokio::time::Instant::now() >= until {
-            return Ok(Json(Inbox { command: found }));
+        if tokio::time::Instant::now() >= until {
+            return Ok(empty());
         }
         tokio::select! {
             _ = &mut bell => {}
@@ -513,32 +524,41 @@ async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::
     device_id_ok(&id)?;
     command.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     let gone = || ApiError(StatusCode::NOT_FOUND, "that device is not there");
-    if !state.devices.lock().unwrap().send(&user, &id, command, now_ms()) {
-        return Err(gone());
-    }
+    let ticket = state.devices.lock().unwrap().send(&user, &id, command, now_ms()).ok_or_else(gone)?;
     state.bell.notify_waiters();
-    // The sender stops its own music on a yes, so the answer waits until the device has really picked it up: one that was
-    // closed a moment ago is still listed, but takes nothing.
+    // The sender stops its own music on a yes, so the answer waits until the device really has it: one that was closed or
+    // cut off a moment ago is still listed, but receives nothing.
     let until = tokio::time::Instant::now() + PICK_UP_WAIT;
     loop {
         let bell = state.bell.notified();
         tokio::pin!(bell);
         bell.as_mut().enable();
-        match state.devices.lock().unwrap().pending(&user, &id) {
-            Some(false) => return Ok(StatusCode::NO_CONTENT),
-            Some(true) => {}
-            // It left while this was waiting: nothing was picked up.
-            None => return Err(gone()),
+        match state.devices.lock().unwrap().delivery(&user, &id, ticket) {
+            Some(Delivery::Received) => return Ok(StatusCode::NO_CONTENT),
+            Some(Delivery::OnItsWay) => {}
+            // Replaced by a newer one, or the device left while this was waiting.
+            Some(Delivery::Dropped) | None => return Err(gone()),
         }
         if tokio::time::Instant::now() >= until {
-            state.devices.lock().unwrap().withdraw(&user, &id);
-            return Err(gone());
+            let arrived = state.devices.lock().unwrap().withdraw(&user, &id, ticket);
+            return if arrived { Ok(StatusCode::NO_CONTENT) } else { Err(gone()) };
         }
         tokio::select! {
             _ = &mut bell => {}
             _ = tokio::time::sleep_until(until) => {}
         }
     }
+}
+
+/// A device says it has what it was given. 410 when it is too late: the sender has been told it did not arrive.
+async fn confirm_command(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path((id, ticket)): axum::extract::Path<(String, u64)>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    device_id_ok(&id)?;
+    if !state.devices.lock().unwrap().confirm(&user, &id, ticket, now_ms()) {
+        return Err(ApiError(StatusCode::GONE, "too late"));
+    }
+    state.bell.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Leave out people who have blocked `viewer`, or whom `viewer` has blocked.

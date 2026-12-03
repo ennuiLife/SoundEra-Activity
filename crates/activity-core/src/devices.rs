@@ -8,6 +8,10 @@ use std::collections::HashMap;
 pub const DEVICE_TTL_MS: u64 = 40_000;
 /// A command nobody picked up is dropped after this long.
 pub const COMMAND_TTL_MS: u64 = 30_000;
+/// How long the sender waits to hear that its command arrived; a confirmation that comes later is refused.
+pub const PICK_UP_MS: u64 = 6_000;
+/// How many arrived commands a device's slot remembers (for the senders still asking, and for a repeated confirmation).
+const KEPT_RECEIPTS: usize = 8;
 /// The longest an inbox request waits.
 pub const MAX_WAIT_SECS: u64 = 25;
 pub const MAX_DEVICES: usize = 10;
@@ -129,17 +133,47 @@ impl Command {
     }
 }
 
+/// A command left for a device, under its ticket.
+struct Parcel {
+    ticket: u64,
+    command: Command,
+    at_ms: u64,
+}
+
+/// Where a command is on its way to a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    OnItsWay,
+    Received,
+    /// It will not arrive any more: replaced by a newer one, or taken back.
+    Dropped,
+}
+
 struct Slot {
     info: DeviceInfo,
     seen_ms: u64,
-    waiting: Option<(Command, u64)>,
+    waiting: Option<Parcel>,
+    /// Given to a request that has yet to confirm it: its ticket and when it was left. An answer on its way to an app that
+    /// can no longer hear it (killed, or cut off from the network) is not a delivery.
+    handed: Option<(u64, u64)>,
+    received: Vec<u64>,
     /// The number of the newest request waiting for this device; an older one stops waiting.
     turn: u64,
+}
+
+impl Slot {
+    fn receipt(&mut self, ticket: u64) {
+        self.received.push(ticket);
+        if self.received.len() > KEPT_RECEIPTS {
+            self.received.remove(0);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct DeviceBoard {
     users: HashMap<String, HashMap<String, Slot>>,
+    last_ticket: u64,
 }
 
 impl DeviceBoard {
@@ -161,7 +195,7 @@ impl DeviceBoard {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many devices");
             }
-            devices.insert(id.to_string(), Slot { info, seen_ms: now_ms, waiting: None, turn: 0 });
+            devices.insert(id.to_string(), Slot { info, seen_ms: now_ms, waiting: None, handed: None, received: Vec::new(), turn: 0 });
         }
         Ok(())
     }
@@ -180,16 +214,16 @@ impl DeviceBoard {
         list
     }
 
-    /// Leaves a command for one of the user's devices (a newer one replaces it). False when that device is not online.
-    pub fn send(&mut self, user: &str, to: &str, command: Command, now_ms: u64) -> bool {
+    /// Leaves a command for one of the user's devices (a newer one replaces it) and gives its ticket. `None` when that
+    /// device is not online.
+    pub fn send(&mut self, user: &str, to: &str, command: Command, now_ms: u64) -> Option<u64> {
         self.prune(now_ms);
-        match self.users.get_mut(user).and_then(|d| d.get_mut(to)) {
-            Some(slot) => {
-                slot.waiting = Some((command, now_ms));
-                true
-            }
-            None => false,
-        }
+        // Never a ticket given before, also not by an earlier run of the service.
+        let ticket = (self.last_ticket + 1).max(now_ms);
+        let slot = self.users.get_mut(user)?.get_mut(to)?;
+        slot.waiting = Some(Parcel { ticket, command, at_ms: now_ms });
+        self.last_ticket = ticket;
+        Some(ticket)
     }
 
     /// A new request starts waiting for a device: any older one is over (its app has given it up, and must not take what
@@ -202,28 +236,63 @@ impl DeviceBoard {
         Some(slot.turn)
     }
 
-    /// Picks up what waits for a device, once, for the request that has `turn`. `Err` when a newer request took over,
-    /// `None` when the device is not known.
-    pub fn take(&mut self, user: &str, id: &str, turn: u64, now_ms: u64) -> Option<Result<Option<Command>, ()>> {
+    /// Picks up what waits for a device, once, for the request that has `turn`, with its ticket. A request that `confirms`
+    /// has to say so afterwards ([`DeviceBoard::confirm`]); for one that does not (an older app) taking is receiving.
+    /// `Err` when a newer request took over, `None` when the device is not known.
+    pub fn take(&mut self, user: &str, id: &str, turn: u64, confirms: bool, now_ms: u64) -> Option<Result<Option<(u64, Command)>, ()>> {
         self.prune(now_ms);
         let slot = self.users.get_mut(user)?.get_mut(id)?;
         if slot.turn != turn {
             return Some(Err(()));
         }
         slot.seen_ms = now_ms;
-        Some(Ok(slot.waiting.take().filter(|(_, at)| now_ms.saturating_sub(*at) < COMMAND_TTL_MS).map(|(c, _)| c)))
+        let Some(parcel) = slot.waiting.take().filter(|p| now_ms.saturating_sub(p.at_ms) < COMMAND_TTL_MS) else { return Some(Ok(None)) };
+        if confirms {
+            slot.handed = Some((parcel.ticket, parcel.at_ms));
+        } else {
+            slot.receipt(parcel.ticket);
+        }
+        Some(Ok(Some((parcel.ticket, parcel.command))))
     }
 
-    /// Is something still waiting to be picked up by a device? `None` when the device is gone (and what waited with it).
-    pub fn pending(&self, user: &str, id: &str) -> Option<bool> {
-        self.users.get(user).and_then(|d| d.get(id)).map(|s| s.waiting.is_some())
+    /// The device says it has the command with this ticket. False when it is too late (the sender has been told it did
+    /// not arrive, or a newer one took its place): the device must then leave it alone.
+    pub fn confirm(&mut self, user: &str, id: &str, ticket: u64, now_ms: u64) -> bool {
+        self.prune(now_ms);
+        let Some(slot) = self.users.get_mut(user).and_then(|d| d.get_mut(id)) else { return false };
+        if slot.received.contains(&ticket) {
+            return true;
+        }
+        if !slot.handed.is_some_and(|(t, at)| t == ticket && now_ms.saturating_sub(at) < PICK_UP_MS) {
+            return false;
+        }
+        slot.handed = None;
+        slot.receipt(ticket);
+        true
     }
 
-    /// Takes back what was not picked up.
-    pub fn withdraw(&mut self, user: &str, id: &str) {
-        if let Some(slot) = self.users.get_mut(user).and_then(|d| d.get_mut(id)) {
+    /// What became of a command. `None` when the device is gone (and what was on its way to it).
+    pub fn delivery(&self, user: &str, id: &str, ticket: u64) -> Option<Delivery> {
+        let slot = self.users.get(user)?.get(id)?;
+        Some(if slot.received.contains(&ticket) {
+            Delivery::Received
+        } else if slot.waiting.as_ref().is_some_and(|p| p.ticket == ticket) || slot.handed.is_some_and(|(t, _)| t == ticket) {
+            Delivery::OnItsWay
+        } else {
+            Delivery::Dropped
+        })
+    }
+
+    /// Takes back a command that has not arrived. True when it arrived after all.
+    pub fn withdraw(&mut self, user: &str, id: &str, ticket: u64) -> bool {
+        let Some(slot) = self.users.get_mut(user).and_then(|d| d.get_mut(id)) else { return false };
+        if slot.waiting.as_ref().is_some_and(|p| p.ticket == ticket) {
             slot.waiting = None;
         }
+        if slot.handed.is_some_and(|(t, _)| t == ticket) {
+            slot.handed = None;
+        }
+        slot.received.contains(&ticket)
     }
 }
 
@@ -241,19 +310,19 @@ mod tests {
 
     fn wait(b: &mut DeviceBoard, user: &str, id: &str, now: u64) -> Option<Option<Command>> {
         let turn = b.begin_wait(user, id, now)?;
-        b.take(user, id, turn, now)?.ok()
+        Some(b.take(user, id, turn, false, now)?.ok()?.map(|(_, c)| c))
     }
 
     #[test]
     fn a_command_reaches_only_the_users_own_online_device_once() {
         let mut b = DeviceBoard::default();
         b.put("alice", "desk-0001", computer(), 0).unwrap();
-        assert!(!b.send("bob", "desk-0001", pull(), 1), "another user cannot reach it");
+        assert!(b.send("bob", "desk-0001", pull(), 1).is_none(), "another user cannot reach it");
         assert!(b.list("bob", 1).is_empty());
-        assert!(b.send("alice", "desk-0001", pull(), 1));
-        assert_eq!(b.pending("alice", "desk-0001"), Some(true));
+        let ticket = b.send("alice", "desk-0001", pull(), 1).unwrap();
+        assert_eq!(b.delivery("alice", "desk-0001", ticket), Some(Delivery::OnItsWay));
         assert_eq!(wait(&mut b, "alice", "desk-0001", 2), Some(Some(pull())));
-        assert_eq!(b.pending("alice", "desk-0001"), Some(false));
+        assert_eq!(b.delivery("alice", "desk-0001", ticket), Some(Delivery::Received), "an older app has it once it took it");
         assert_eq!(wait(&mut b, "alice", "desk-0001", 3), Some(None));
     }
 
@@ -263,9 +332,44 @@ mod tests {
         b.put("alice", "desk-0001", computer(), 0).unwrap();
         let old = b.begin_wait("alice", "desk-0001", 0).unwrap();
         let new = b.begin_wait("alice", "desk-0001", 0).unwrap();
-        b.send("alice", "desk-0001", pull(), 0);
-        assert_eq!(b.take("alice", "desk-0001", old, 1), Some(Err(())));
-        assert_eq!(b.take("alice", "desk-0001", new, 1), Some(Ok(Some(pull()))));
+        let ticket = b.send("alice", "desk-0001", pull(), 0).unwrap();
+        assert_eq!(b.take("alice", "desk-0001", old, true, 1), Some(Err(())));
+        assert_eq!(b.take("alice", "desk-0001", new, true, 1), Some(Ok(Some((ticket, pull())))));
+    }
+
+    #[test]
+    fn a_command_has_arrived_only_once_it_is_confirmed_in_time() {
+        let mut b = DeviceBoard::default();
+        b.put("alice", "desk-0001", computer(), 0).unwrap();
+        let take = |b: &mut DeviceBoard, now| {
+            let turn = b.begin_wait("alice", "desk-0001", now).unwrap();
+            b.take("alice", "desk-0001", turn, true, now).unwrap().unwrap().unwrap().0
+        };
+        let ticket = b.send("alice", "desk-0001", pull(), 0).unwrap();
+        assert!(!b.confirm("alice", "desk-0001", ticket, 1), "not handed over yet");
+        assert_eq!(take(&mut b, 1), ticket);
+        assert_eq!(b.delivery("alice", "desk-0001", ticket), Some(Delivery::OnItsWay));
+        assert!(!b.confirm("bob", "desk-0001", ticket, 2));
+        assert!(b.confirm("alice", "desk-0001", ticket, 2) && b.confirm("alice", "desk-0001", ticket, 3));
+        assert_eq!(b.delivery("alice", "desk-0001", ticket), Some(Delivery::Received));
+        assert!(b.withdraw("alice", "desk-0001", ticket), "it had arrived");
+
+        let late = b.send("alice", "desk-0001", pull(), 10).unwrap();
+        assert!(late > ticket);
+        take(&mut b, 10);
+        assert!(!b.confirm("alice", "desk-0001", late, 10 + PICK_UP_MS), "the sender has given up");
+
+        let back = b.send("alice", "desk-0001", pull(), 20).unwrap();
+        take(&mut b, 20);
+        assert!(!b.withdraw("alice", "desk-0001", back));
+        assert!(!b.confirm("alice", "desk-0001", back, 21), "taken back");
+
+        let first = b.send("alice", "desk-0001", pull(), 30).unwrap();
+        let second = b.send("alice", "desk-0001", pull(), 30).unwrap();
+        assert_eq!(b.delivery("alice", "desk-0001", first), Some(Delivery::Dropped));
+        assert_eq!(take(&mut b, 30), second);
+        b.remove("alice", "desk-0001");
+        assert_eq!(b.delivery("alice", "desk-0001", second), None);
     }
 
     #[test]

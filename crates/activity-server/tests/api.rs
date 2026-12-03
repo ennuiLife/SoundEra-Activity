@@ -761,3 +761,63 @@ async fn a_users_devices_hand_each_other_music_and_nobody_else_can() {
     assert_eq!(s.http.delete(url("devices/desk-0001")).bearer_auth(&alice).send().await.unwrap().status(), 204);
     assert_eq!(s.http.post(url("devices/desk-0001/inbox")).bearer_auth(&alice).json(&play).send().await.unwrap().status(), 404);
 }
+
+/// A receiver that says it will confirm: the sender hears "sent" only once it did.
+#[tokio::test]
+async fn a_hand_over_counts_only_once_the_receiver_confirms_it() {
+    let s = start().await;
+    let alice = s.login("alice").await;
+    let url = |p: &str| format!("{}/{p}", s.base);
+    assert_eq!(s.http.put(url("devices/phone-001")).bearer_auth(&alice).json(&json!({"kind": "phone"})).send().await.unwrap().status(), 204);
+    let play = json!({"kind": "play", "from": "desk-0001", "songs": [{"id": "s1", "title": "One"}], "index": 0, "position_ms": 0, "playing": true});
+    let waiter = || {
+        let (http, to, session) = (s.http.clone(), url("devices/phone-001/inbox?wait=20&confirm=true"), alice.clone());
+        tokio::spawn(async move { http.get(to).bearer_auth(session).send().await.unwrap().json::<Value>().await.unwrap() })
+    };
+    let sender = || {
+        let (http, to, session, body) = (s.http.clone(), url("devices/phone-001/inbox"), alice.clone(), play.clone());
+        tokio::spawn(async move { http.post(to).bearer_auth(session).json(&body).send().await.unwrap().status() })
+    };
+    let confirm = |ticket: u64| s.http.post(url(&format!("devices/phone-001/inbox/{ticket}"))).bearer_auth(&alice).send();
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
+
+    // Taken and confirmed: the sender is answered only after the confirmation.
+    let waiting = waiter();
+    pause().await;
+    let sending = sender();
+    let got = waiting.await.unwrap();
+    assert_eq!(got["command"]["songs"][0]["title"], "One");
+    let ticket = got["ticket"].as_u64().expect("a ticket to confirm with");
+    pause().await;
+    assert!(!sending.is_finished(), "handed over is not received");
+    assert_eq!(confirm(ticket).await.unwrap().status(), 204);
+    assert_eq!(sending.await.unwrap(), 204);
+    assert_eq!(confirm(ticket).await.unwrap().status(), 204, "saying it again changes nothing");
+    assert_eq!(confirm(ticket + 1).await.unwrap().status(), 410, "a ticket nobody was given");
+
+    // Taken by a request whose app never hears the answer (its network was cut): the sender is told it did not go through,
+    // a late confirmation is refused, and the command is gone.
+    let waiting = waiter();
+    pause().await;
+    let started = std::time::Instant::now();
+    let sending = sender();
+    let ticket = waiting.await.unwrap()["ticket"].as_u64().unwrap();
+    assert_eq!(sending.await.unwrap(), 404);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    assert_eq!(confirm(ticket).await.unwrap().status(), 410);
+    let later: Value = s.http.get(url("devices/phone-001/inbox?confirm=true")).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+    assert!(later["command"].is_null() && later.get("ticket").is_none());
+
+    // A newer command takes the place of one still on its way: the older sender is not told it arrived.
+    let first = sender();
+    pause().await;
+    let second = sender();
+    assert_eq!(first.await.unwrap(), 404);
+    let got = waiter().await.unwrap();
+    assert_eq!(confirm(got["ticket"].as_u64().unwrap()).await.unwrap().status(), 204);
+    assert_eq!(second.await.unwrap(), 204);
+
+    // Only the signed-in user's own devices.
+    let bob = s.login("bob").await;
+    assert_eq!(s.http.post(url("devices/phone-001/inbox/1")).bearer_auth(&bob).send().await.unwrap().status(), 410);
+}
