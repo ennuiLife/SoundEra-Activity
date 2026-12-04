@@ -456,6 +456,13 @@ async fn a_profile_is_shared_seen_by_others_and_gone_when_sharing_stops() {
     let v: Value = get(a.clone(), "bob").await.json().await.unwrap();
     assert_eq!((v["user"].as_str(), v["summary"]["plays"].as_u64(), v["summary"]["top_artists"][0]["name"].as_str()), (Some("bob"), Some(654), Some("Fictional Band")));
     assert_eq!((v["followers"].as_u64(), v["you_follow"].as_bool(), v["playing_now"].as_bool()), (Some(1), Some(true), Some(true)), "alice follows bob: bob has one follower, and you_follow is true for alice");
+    assert_eq!((&v["follower_names"], &v["following_names"]), (&json!(["alice"]), &json!([])));
+    // Someone (cara) alice blocked is left out of the names she is shown.
+    let c = s.login("cara").await;
+    s.http.put(format!("{}/follows/bob", s.base)).bearer_auth(&c).send().await.unwrap();
+    s.http.put(format!("{}/blocks/cara", s.base)).bearer_auth(&a).send().await.unwrap();
+    let v: Value = get(a.clone(), "bob").await.json().await.unwrap();
+    assert_eq!((v["followers"].as_u64(), &v["follower_names"]), (Some(2), &json!(["alice"])));
     // Bad input is refused.
     let mut bad = summary();
     bad["top_artists"] = json!((0..6).map(|i| json!({"name": format!("a{i}"), "plays": 1})).collect::<Vec<_>>());
@@ -820,4 +827,59 @@ async fn a_hand_over_counts_only_once_the_receiver_confirms_it() {
     // Only the signed-in user's own devices.
     let bob = s.login("bob").await;
     assert_eq!(s.http.post(url("devices/phone-001/inbox/1")).bearer_auth(&bob).send().await.unwrap().status(), 410);
+}
+
+#[tokio::test]
+async fn the_djs_state_reaches_waiting_members_and_old_apps_are_told_to_update() {
+    let s = start().await;
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    let new = |method: reqwest::Method, path: &str, session: &str| s.http.request(method, format!("{}{path}", s.base)).bearer_auth(session).header("X-SoundEra-Party", "2");
+    for who in ["bob", "cara"] {
+        new(reqwest::Method::PUT, &format!("/follows/{who}"), &a).send().await.unwrap();
+    }
+    new(reqwest::Method::PUT, "/party/invite/bob", &a).send().await.unwrap();
+    let id = new(reqwest::Method::GET, "/party", &b).send().await.unwrap().json::<Value>().await.unwrap()["invites"][0]["party_id"].as_u64().unwrap();
+    assert_eq!(new(reqwest::Method::PUT, &format!("/party/accept/{id}"), &b).send().await.unwrap().status(), 200);
+    // The time call needs no login.
+    let t = s.http.get(format!("{}/time", s.base)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert!(t["now_ms"].as_u64().unwrap() > 0);
+    // Bob waits for a change; alice (the DJ) writes the state, and bob's request answers with it.
+    let rev = new(reqwest::Method::GET, "/party/sync", &b).send().await.unwrap().json::<Value>().await.unwrap()["revision"].as_u64().unwrap();
+    let waiting = new(reqwest::Method::GET, &format!("/party/sync?after={rev}&wait=10"), &b).send();
+    let write = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let r = new(reqwest::Method::PUT, "/party/sync", &a).body(r#"{"now":{"song":{"id":"s1"},"playing":true,"position_ms":1000,"at_ms":5}}"#).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    };
+    let started = std::time::Instant::now();
+    let (got, ()) = tokio::join!(waiting, write);
+    let got = got.unwrap().json::<Value>().await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "answered at the change, not at the end of the wait");
+    assert_eq!(got["sync"]["now"]["song"]["id"], "s1");
+    assert_eq!(got["sync"]["dj"], "alice");
+    assert_eq!(got["sync"]["revision"], got["revision"]);
+    // Only the DJ writes.
+    assert_eq!(new(reqwest::Method::PUT, "/party/sync", &b).body("{}").send().await.unwrap().status(), 403);
+    // An old app (no header) cannot join a party with a shared state, and gets a whisper saying why.
+    new(reqwest::Method::PUT, "/party/invite/cara", &a).send().await.unwrap();
+    let old = |method: reqwest::Method, path: &str| s.http.request(method, format!("{}{path}", s.base)).bearer_auth(&c);
+    assert_eq!(old(reqwest::Method::PUT, &format!("/party/accept/{id}")).send().await.unwrap().status(), 426);
+    let chat = old(reqwest::Method::GET, "/chat").send().await.unwrap().json::<Value>().await.unwrap();
+    assert!(chat.as_array().unwrap().iter().any(|m| m["body"].as_str().unwrap_or("").contains("newer SoundEra") && m["to"] == "cara"), "{chat}");
+    // Trying again does not whisper again: an old app cannot fill the DJ's chat.
+    assert_eq!(old(reqwest::Method::PUT, &format!("/party/accept/{id}")).send().await.unwrap().status(), 426);
+    let chat = old(reqwest::Method::GET, "/chat").send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(chat.as_array().unwrap().iter().filter(|m| m["body"].as_str().unwrap_or("").contains("newer SoundEra")).count(), 1, "{chat}");
+    // One user holds a few waiting requests at most; one past that is answered at once.
+    let rev = new(reqwest::Method::GET, "/party/sync", &b).send().await.unwrap().json::<Value>().await.unwrap()["revision"].as_u64().unwrap();
+    let path = format!("/party/sync?after={rev}&wait=3");
+    let holders: Vec<_> = (0..4).map(|_| new(reqwest::Method::GET, &path, &b).send()).collect();
+    let extra = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        new(reqwest::Method::GET, &path, &b).send().await.unwrap();
+        started.elapsed()
+    };
+    let (took, _) = tokio::join!(extra, futures_util::future::join_all(holders));
+    assert!(took < std::time::Duration::from_secs(2), "the fifth request did not wait: {took:?}");
 }

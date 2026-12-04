@@ -108,12 +108,16 @@ pub struct AppState {
     devices: Arc<Mutex<DeviceBoard>>,
     /// Rings when a command was left for a device, for the requests that wait for one.
     bell: Arc<tokio::sync::Notify>,
+    /// How many requests each user has waiting for a party change, so one user cannot hold many open.
+    sync_waits: Arc<Mutex<HashMap<String, usize>>>,
+    /// Who was already told, in the DJ's name, that a party needs a newer app (party, user): told once, not on every try.
+    told_update: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
 }
 
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
     }
 
     /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
@@ -169,6 +173,8 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/party/invites/{id}", axum::routing::delete(party_decline))
         .route("/activity/v1/party/leader/{user}", put(party_set_leader))
         .route("/activity/v1/party/members/{user}", axum::routing::delete(party_kick))
+        .route("/activity/v1/party/sync", get(party_sync_get).put(party_sync_put))
+        .route("/activity/v1/time", get(service_time))
         .route("/activity/v1/pair/{id}", get(pair_get).put(pair_put))
         .route("/activity/v1/devices", get(list_devices))
         .route("/activity/v1/devices/{id}", put(put_device).delete(delete_device))
@@ -751,6 +757,9 @@ struct ProfileOut {
     updated_at_ms: u64,
     followers: usize,
     following: usize,
+    /// Who they are, without anyone you blocked or who blocked you (0.5.0 and up).
+    follower_names: Vec<String>,
+    following_names: Vec<String>,
     you_follow: bool,
     playing_now: bool,
 }
@@ -759,7 +768,7 @@ struct ProfileOut {
 async fn get_profile(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<ProfileOut>> {
     let user = authed(&state, &headers)?;
     let not_found = ApiError(StatusCode::NOT_FOUND, "no profile to show");
-    let (summary, updated_at_ms, followers, following, you_follow) = {
+    let (summary, updated_at_ms, followers, following, follower_names, following_names, you_follow) = {
         let conn = state.db.lock().unwrap();
         if target != user
             && (db::is_blocked(&conn, &user, &target).map_err(internal)? || db::is_blocked(&conn, &target, &user).map_err(internal)? || !db::share_presence(&conn, &target).map_err(internal)?)
@@ -770,10 +779,21 @@ async fn get_profile(State(state): State<AppState>, headers: HeaderMap, axum::ex
         let summary: activity_core::ProfileSummary = serde_json::from_str(&json).map_err(internal)?;
         let followers = db::followers(&conn, &target).map_err(internal)?;
         let following = db::following(&conn, &target).map_err(internal)?;
-        (summary, at, followers.len(), following.len(), followers.contains(&user))
+        let you_follow = followers.contains(&user);
+        let seen = |names: &[String]| -> ApiResult<Vec<String>> {
+            let mut out = Vec::new();
+            for n in names {
+                if *n == user || !(db::is_blocked(&conn, &user, n).map_err(internal)? || db::is_blocked(&conn, n, &user).map_err(internal)?) {
+                    out.push(n.clone());
+                }
+            }
+            Ok(out)
+        };
+        let (follower_names, following_names) = (seen(&followers)?, seen(&following)?);
+        (summary, at, followers.len(), following.len(), follower_names, following_names, you_follow)
     };
     let playing_now = state.board.lock().unwrap().visible_to(&user, now_ms()).iter().any(|e| e.user == target);
-    Ok(Json(ProfileOut { user: target, summary, updated_at_ms, followers, following, you_follow, playing_now }))
+    Ok(Json(ProfileOut { user: target, summary, updated_at_ms, followers, following, follower_names, following_names, you_follow, playing_now }))
 }
 
 /// Turn an uploaded picture (PNG or JPEG, any size up to the limits) into a small square PNG, or say why not.
@@ -871,6 +891,7 @@ async fn block_user(State(state): State<AppState>, headers: HeaderMap, axum::ext
     drop(conn);
     // ...and sharing a party: the blocked person is sent away (or you leave, when they are the DJ).
     state.parties.lock().unwrap().separate(&user, &target);
+    party_changed(&state);
     // ...and listening along, both ways.
     let was_mine = {
         let mut listens = state.listens.lock().unwrap();
@@ -938,13 +959,132 @@ fn party_error(e: activity_core::party::PartyError) -> ApiError {
     let code = match e {
         E::NotLeader => StatusCode::FORBIDDEN,
         E::NotInParty | E::NoSuchInvite | E::NotMember => StatusCode::NOT_FOUND,
+        E::NeedsUpdate => StatusCode::UPGRADE_REQUIRED,
         _ => StatusCode::CONFLICT,
     };
     ApiError(code, e.message())
 }
 
+/// The party protocol the app speaks, from its `X-SoundEra-Party` header (none: 1, the apps before the shared state).
+fn party_protocol(headers: &HeaderMap) -> u32 {
+    headers.get("x-soundera-party").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
+/// The signed-in user of a party call, noting which party protocol their app speaks.
+fn party_user(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
+    let user = authed(state, headers)?;
+    state.parties.lock().unwrap().note_protocol(&user, party_protocol(headers));
+    Ok(user)
+}
+
+/// Something in a party changed: the requests waiting for one look again.
+fn party_changed(state: &AppState) {
+    state.bell.notify_waiters();
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    wait: u64,
+}
+
+#[derive(Serialize)]
+struct SyncOut {
+    revision: u64,
+    party: Option<activity_core::party::PartyView>,
+    /// The state the DJ wrote last, as written (with `revision` and `dj` set by the service).
+    sync: Option<serde_json::Value>,
+}
+
+/// Longest wait of a request for a party change.
+const SYNC_MAX_WAIT_SECS: u64 = 25;
+/// Most requests one user may have waiting for a party change at once.
+const SYNC_MAX_WAITERS: usize = 4;
+
+/// The party's state: at once when it changed since `after`, otherwise once it changes (or after `wait` seconds).
+async fn party_sync_get(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SyncQuery>) -> ApiResult<Json<SyncOut>> {
+    let user = party_user(&state, &headers)?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(SYNC_MAX_WAIT_SECS));
+    // A user waits on a few requests at most (their computer and phone, say); past that one is answered at once. The count
+    // is given back when the request ends, also when the app goes away while it waits.
+    struct Waiting(Arc<Mutex<HashMap<String, usize>>>, String);
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            let mut waits = self.0.lock().unwrap();
+            if let Some(n) = waits.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    waits.remove(&self.1);
+                }
+            }
+        }
+    }
+    let may_wait = {
+        let mut waits = state.sync_waits.lock().unwrap();
+        let n = waits.entry(user.clone()).or_default();
+        *n += 1;
+        *n <= SYNC_MAX_WAITERS
+    };
+    let _waiting = Waiting(state.sync_waits.clone(), user.clone());
+    loop {
+        let bell = state.bell.notified();
+        tokio::pin!(bell);
+        bell.as_mut().enable();
+        let found = state.parties.lock().unwrap().sync_of(&user, now_ms());
+        let revision = found.as_ref().map_or(0, |(v, _)| v.revision);
+        if revision != q.after || !may_wait || tokio::time::Instant::now() >= until {
+            let (party, sync) = match found {
+                Some((v, s)) => (Some(v), s.and_then(|s| serde_json::from_str(&s).ok())),
+                None => (None, None),
+            };
+            return Ok(Json(SyncOut { revision, party, sync }));
+        }
+        tokio::select! {
+            _ = &mut bell => {}
+            _ = tokio::time::sleep_until(until) => {}
+            // A DJ who goes quiet is noticed even when nothing else rings.
+            _ = tokio::time::sleep(Duration::from_millis(activity_core::party::DJ_GONE_MS / 4)) => {}
+        }
+    }
+}
+
+/// The DJ writes the party's state (any JSON object; `revision` and `dj` are set here).
+async fn party_sync_put(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Json<SyncOut>> {
+    let user = party_user(&state, &headers)?;
+    if body.len() > activity_core::party::MAX_SYNC_BYTES {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "the party's state is too big"));
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| ApiError(StatusCode::BAD_REQUEST, "the party's state is not JSON"))?;
+    let Some(obj) = value.as_object_mut() else { return Err(ApiError(StatusCode::BAD_REQUEST, "the party's state is not an object")) };
+    obj.insert("dj".into(), serde_json::Value::String(user.clone()));
+    let revision = state
+        .parties
+        .lock()
+        .unwrap()
+        .put_sync(&user, now_ms(), |rev| {
+            obj.insert("revision".into(), serde_json::Value::from(rev));
+            serde_json::Value::Object(obj.clone()).to_string()
+        })
+        .map_err(party_error)?;
+    party_changed(&state);
+    let party = state.parties.lock().unwrap().party_of(&user);
+    Ok(Json(SyncOut { revision, party, sync: Some(value) }))
+}
+
+#[derive(Serialize)]
+struct TimeOut {
+    now_ms: u64,
+}
+
+/// The service's clock, for the apps to measure theirs against (no login: it tells nothing).
+async fn service_time() -> Json<TimeOut> {
+    Json(TimeOut { now_ms: now_ms() })
+}
+
 async fn party_state(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<PartyOut>> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     let mut parties = state.parties.lock().unwrap();
     let invites = parties.invites_for(&user, now_ms());
     Ok(Json(PartyOut { party: parties.party_of(&user), invites }))
@@ -952,7 +1092,7 @@ async fn party_state(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
 
 /// Only people you follow can be invited, and never someone who blocked you or whom you blocked.
 async fn party_invite(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<StatusCode> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     {
         let conn = state.db.lock().unwrap();
         if !db::following(&conn, &user).map_err(internal)?.contains(&target) {
@@ -967,32 +1107,53 @@ async fn party_invite(State(state): State<AppState>, headers: HeaderMap, axum::e
 }
 
 async fn party_accept(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<u64>) -> ApiResult<Json<activity_core::party::PartyView>> {
-    let user = authed(&state, &headers)?;
-    let view = state.parties.lock().unwrap().accept(&user, id, now_ms()).map_err(party_error)?;
+    let user = party_user(&state, &headers)?;
+    let accepted = state.parties.lock().unwrap().accept(&user, id, now_ms());
+    if accepted == Err(activity_core::party::PartyError::NeedsUpdate) {
+        // An old app shows its own words for a refused call, which would mislead: a whisper from the DJ says what to do.
+        let leader = state.parties.lock().unwrap().leader_of_party(id);
+        let first = {
+            let mut told = state.told_update.lock().unwrap();
+            // (A bound on what is remembered: at worst someone is told twice.)
+            if told.len() > 10_000 {
+                told.clear();
+            }
+            told.insert((id, user.clone()))
+        };
+        if let (Some(leader), true) = (leader, first) {
+            let conn = state.db.lock().unwrap();
+            let _ = db::add_message(&conn, &leader, "This party needs a newer SoundEra. Update to join.", None, Some(&user), None, now_ms(), activity_core::social::CHAT_KEEP_MS);
+        }
+    }
+    let view = accepted.map_err(party_error)?;
+    party_changed(&state);
     Ok(Json(view))
 }
 
 async fn party_decline(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<u64>) -> ApiResult<StatusCode> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     state.parties.lock().unwrap().decline(&user, id);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn party_leave(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<StatusCode> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     state.parties.lock().unwrap().leave(&user);
+    party_changed(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn party_set_leader(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<activity_core::party::PartyView>> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     let view = state.parties.lock().unwrap().set_leader(&user, &target).map_err(party_error)?;
+    party_changed(&state);
     Ok(Json(view))
 }
 
 async fn party_kick(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<activity_core::party::PartyView>> {
-    let user = authed(&state, &headers)?;
+    let user = party_user(&state, &headers)?;
     let view = state.parties.lock().unwrap().kick(&user, &target).map_err(party_error)?;
+    party_changed(&state);
     Ok(Json(view))
 }
 

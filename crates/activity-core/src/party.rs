@@ -8,6 +8,12 @@ use std::collections::HashMap;
 pub const MAX_MEMBERS: usize = 5;
 /// An invitation that is not answered is forgotten after this long.
 pub const INVITE_TTL_MS: u64 = 2 * 60_000;
+/// The party protocol with a shared state (PARTY.md, SoundEra 0.17 and up). Apps that say nothing speak protocol 1.
+pub const SYNC_PROTOCOL: u32 = 2;
+/// A DJ who has written the party's state and then not for this long has gone: the next member takes over.
+pub const DJ_GONE_MS: u64 = 20_000;
+/// The biggest party state a DJ may write.
+pub const MAX_SYNC_BYTES: usize = 12 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyView {
@@ -15,6 +21,12 @@ pub struct PartyView {
     pub leader: String,
     /// In the order they joined (the DJ's successor is the first one after them).
     pub members: Vec<String>,
+    /// Goes up with every change of the party (members, DJ, its state), so a waiting app knows when to look.
+    #[serde(default)]
+    pub revision: u64,
+    /// Members whose SoundEra is too old to follow the party's shared state.
+    #[serde(default)]
+    pub old: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +49,8 @@ pub enum PartyError {
     BusyInOtherParty,
     NotMember,
     Yourself,
+    /// This party keeps a shared state, which the app asking does not understand.
+    NeedsUpdate,
 }
 
 impl PartyError {
@@ -52,6 +66,7 @@ impl PartyError {
             PartyError::BusyInOtherParty => "leave your party first",
             PartyError::NotMember => "that person is not in the party",
             PartyError::Yourself => "that is you",
+            PartyError::NeedsUpdate => "this party needs a newer SoundEra",
         }
     }
 }
@@ -60,6 +75,16 @@ struct Party {
     id: u64,
     leader: String,
     members: Vec<String>,
+    rev: u64,
+    /// The state the DJ wrote last (JSON, as the DJ's app sent it), and when.
+    sync: Option<String>,
+    beat_ms: u64,
+}
+
+impl Party {
+    fn new(id: u64, leader: &str) -> Party {
+        Party { id, leader: leader.to_string(), members: vec![leader.to_string()], rev: 0, sync: None, beat_ms: 0 }
+    }
 }
 
 struct Invite {
@@ -74,15 +99,88 @@ pub struct Parties {
     by_id: HashMap<u64, Party>,
     member_of: HashMap<String, u64>,
     invites: HashMap<String, Vec<Invite>>,
+    /// Counts every change of any party; a changed party takes the new count as its revision.
+    stamp: u64,
+    /// The party protocol each person's app said it speaks last.
+    protocol: HashMap<String, u32>,
 }
 
 impl Parties {
     fn view(p: &Party) -> PartyView {
-        PartyView { id: p.id, leader: p.leader.clone(), members: p.members.clone() }
+        PartyView { id: p.id, leader: p.leader.clone(), members: p.members.clone(), revision: p.rev, old: Vec::new() }
+    }
+
+    /// The view, with who is on an old app (only once the party keeps a shared state).
+    fn view_for(&self, p: &Party) -> PartyView {
+        let mut v = Self::view(p);
+        if p.sync.is_some() {
+            v.old = p.members.iter().filter(|m| self.protocol_of(m) < SYNC_PROTOCOL).cloned().collect();
+        }
+        v
+    }
+
+    /// A DJ whose SoundEra does not write the shared state cannot keep it: it goes (and with it the 20 s takeover), so the
+    /// members follow the DJ's presence instead of a state nobody updates.
+    fn settle_leader(&mut self, id: u64) {
+        let old_dj = self.by_id.get(&id).is_some_and(|p| p.sync.is_some() && self.protocol_of(&p.leader) < SYNC_PROTOCOL);
+        if old_dj {
+            if let Some(p) = self.by_id.get_mut(&id) {
+                p.sync = None;
+                p.beat_ms = 0;
+            }
+        }
+    }
+
+    fn touch(&mut self, id: u64) {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        if let Some(p) = self.by_id.get_mut(&id) {
+            p.rev = stamp;
+        }
+    }
+
+    /// What `user`'s app says it speaks (on every party call).
+    pub fn note_protocol(&mut self, user: &str, protocol: u32) {
+        self.protocol.insert(user.to_string(), protocol);
+    }
+
+    fn protocol_of(&self, user: &str) -> u32 {
+        self.protocol.get(user).copied().unwrap_or(1)
+    }
+
+    /// The DJ writes the party's state; `make` is given the party's new revision and returns the state to keep (JSON).
+    pub fn put_sync(&mut self, user: &str, now_ms: u64, make: impl FnOnce(u64) -> String) -> Result<u64, PartyError> {
+        let id = *self.member_of.get(user).ok_or(PartyError::NotInParty)?;
+        let rev = self.stamp + 1;
+        let party = self.by_id.get_mut(&id).ok_or(PartyError::NotInParty)?;
+        if party.leader != user {
+            return Err(PartyError::NotLeader);
+        }
+        party.sync = Some(make(rev));
+        party.beat_ms = now_ms;
+        self.touch(id);
+        Ok(rev)
+    }
+
+    /// Who is the DJ of party `id`.
+    pub fn leader_of_party(&self, id: u64) -> Option<String> {
+        self.by_id.get(&id).map(|p| p.leader.clone())
+    }
+
+    /// The party `user` is in and its state, after looking whether its DJ has gone.
+    pub fn sync_of(&mut self, user: &str, now_ms: u64) -> Option<(PartyView, Option<String>)> {
+        self.expire(now_ms);
+        let p = self.member_of.get(user).and_then(|id| self.by_id.get(id))?;
+        Some((self.view_for(p), p.sync.clone()))
+    }
+
+    /// The revision `user` would see (0: not in a party).
+    pub fn revision_of(&self, user: &str) -> u64 {
+        self.member_of.get(user).and_then(|id| self.by_id.get(id)).map_or(0, |p| p.rev)
     }
 
     pub fn party_of(&self, user: &str) -> Option<PartyView> {
-        self.member_of.get(user).and_then(|id| self.by_id.get(id)).map(Self::view)
+        self.member_of.get(user).and_then(|id| self.by_id.get(id)).map(|p| self.view_for(p))
     }
 
     /// Everyone in the party `user` is in (or `user` alone).
@@ -98,6 +196,23 @@ impl Parties {
         let alive: Vec<u64> = self.by_id.keys().copied().collect();
         for list in self.invites.values_mut() {
             list.retain(|i| alive.contains(&i.party_id));
+        }
+        // A DJ who kept the party's state and then went quiet has gone: the longest-standing member takes over (and has
+        // the same time to start writing).
+        let gone: Vec<u64> = self.by_id.values().filter(|p| p.beat_ms > 0 && p.members.len() > 1 && now_ms.saturating_sub(p.beat_ms) >= DJ_GONE_MS).map(|p| p.id).collect();
+        for id in gone {
+            if let Some(p) = self.by_id.get(&id) {
+                // The next member after the DJ, preferring one whose SoundEra keeps the shared state.
+                let at = p.members.iter().position(|m| *m == p.leader).unwrap_or(0);
+                let order: Vec<String> = (1..p.members.len()).map(|k| p.members[(at + k) % p.members.len()].clone()).collect();
+                let next = order.iter().find(|m| self.protocol_of(m) >= SYNC_PROTOCOL).or(order.first()).cloned();
+                if let (Some(next), Some(p)) = (next, self.by_id.get_mut(&id)) {
+                    p.leader = next;
+                    p.beat_ms = now_ms;
+                }
+            }
+            self.settle_leader(id);
+            self.touch(id);
         }
     }
 
@@ -132,7 +247,7 @@ impl Parties {
             None => {
                 self.next_id += 1;
                 let id = self.next_id;
-                self.by_id.insert(id, Party { id, leader: from.to_string(), members: vec![from.to_string()] });
+                self.by_id.insert(id, Party::new(id, from));
                 self.member_of.insert(from.to_string(), id);
                 id
             }
@@ -155,6 +270,9 @@ impl Parties {
         if !self.invites.get(user).is_some_and(|l| l.iter().any(|i| i.party_id == party_id)) {
             return Err(PartyError::NoSuchInvite);
         }
+        if self.by_id.get(&party_id).is_some_and(|p| p.sync.is_some()) && self.protocol_of(user) < SYNC_PROTOCOL {
+            return Err(PartyError::NeedsUpdate);
+        }
         if let Some(mine) = self.party_of(user) {
             if mine.members.len() > 1 {
                 return Err(PartyError::BusyInOtherParty);
@@ -168,7 +286,8 @@ impl Parties {
         party.members.push(user.to_string());
         self.member_of.insert(user.to_string(), party_id);
         self.invites.remove(user);
-        Ok(Self::view(self.by_id.get(&party_id).expect("the party exists")))
+        self.touch(party_id);
+        Ok(self.view_for(self.by_id.get(&party_id).expect("the party exists")))
     }
 
     pub fn decline(&mut self, user: &str, party_id: u64) -> bool {
@@ -194,9 +313,12 @@ impl Parties {
             return Some((None, before));
         }
         if party.leader == user {
+            // The old DJ wrote moments ago, so the new one has nearly `DJ_GONE_MS` to start writing.
             party.leader = party.members[0].clone();
         }
-        Some((Some(Self::view(self.by_id.get(&id).expect("the party exists"))), before))
+        self.settle_leader(id);
+        self.touch(id);
+        Some((Some(self.view_for(self.by_id.get(&id).expect("the party exists"))), before))
     }
 
     /// The DJ hands the lead to another member.
@@ -213,7 +335,9 @@ impl Parties {
             return Err(PartyError::NotMember);
         }
         party.leader = to.to_string();
-        Ok(Self::view(party))
+        self.settle_leader(id);
+        self.touch(id);
+        Ok(self.view_for(self.by_id.get(&id).expect("the party exists")))
     }
 
     /// The DJ sends a member away.
@@ -231,7 +355,8 @@ impl Parties {
         }
         party.members.retain(|m| m != who);
         self.member_of.remove(who);
-        Ok(Self::view(self.by_id.get(&id).expect("the party exists")))
+        self.touch(id);
+        Ok(self.view_for(self.by_id.get(&id).expect("the party exists")))
     }
 
     /// Two people no longer want to share anything (one blocked the other): invitations between them go, and if they
@@ -255,6 +380,51 @@ impl Parties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_party_with_a_shared_state_turns_old_apps_away_and_replaces_a_dj_who_went_quiet() {
+        let mut p = Parties::default();
+        let id = p.invite("ann", "bob", 0).unwrap();
+        p.note_protocol("ann", SYNC_PROTOCOL);
+        p.note_protocol("bob", SYNC_PROTOCOL);
+        p.accept("bob", id, 0).unwrap();
+        let r1 = p.revision_of("bob");
+        assert_eq!(p.put_sync("bob", 10, |_| "{}".into()), Err(PartyError::NotLeader));
+        let r2 = p.put_sync("ann", 10, |_| "{\"now\":null}".into()).unwrap();
+        assert_eq!(p.revision_of("bob"), r2);
+        assert!(r2 > r1, "a written state is a change members wait for");
+        assert_eq!(p.sync_of("bob", 20).unwrap().1.as_deref(), Some("{\"now\":null}"));
+        // An app that does not speak the protocol cannot join it.
+        p.invite("ann", "cid", 30).unwrap();
+        assert_eq!(p.accept("cid", id, 40), Err(PartyError::NeedsUpdate));
+        // The DJ goes quiet: after DJ_GONE_MS the next member takes over.
+        assert_eq!(p.sync_of("bob", 10 + DJ_GONE_MS - 1).unwrap().0.leader, "ann");
+        let (view, _) = p.sync_of("bob", 10 + DJ_GONE_MS).unwrap();
+        assert_eq!(view.leader, "bob");
+        assert!(view.revision > r2);
+    }
+
+    #[test]
+    fn a_dj_on_an_old_app_drops_the_shared_state_and_the_takeover_prefers_a_current_app() {
+        let mut p = Parties::default();
+        let id = p.invite("ann", "bob", 0).unwrap();
+        for u in ["ann", "bob", "dan"] {
+            p.note_protocol(u, SYNC_PROTOCOL);
+        }
+        p.accept("bob", id, 0).unwrap();
+        p.invite("ann", "dan", 0).unwrap();
+        p.accept("dan", id, 0).unwrap();
+        // Bob updates nothing any more (an old app on another device): the takeover skips him.
+        p.note_protocol("bob", 1);
+        p.put_sync("ann", 10, |_| "{}".into()).unwrap();
+        assert_eq!(p.sync_of("dan", 10 + DJ_GONE_MS).unwrap().0.leader, "dan", "bob is skipped");
+        // Handing the lead to an old app ends the shared state: the members follow its presence instead.
+        p.put_sync("dan", 30_000, |_| "{}".into()).unwrap();
+        p.set_leader("dan", "bob").unwrap();
+        let (view, sync) = p.sync_of("ann", 30_001).unwrap();
+        assert_eq!((view.leader.as_str(), sync), ("bob", None));
+        assert_eq!(p.sync_of("ann", 30_000 + 10 * DJ_GONE_MS).unwrap().0.leader, "bob", "no takeover without a state");
+    }
 
     fn party_of_three() -> Parties {
         let mut p = Parties::default();
