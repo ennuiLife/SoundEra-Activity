@@ -7,7 +7,7 @@ SoundEra Activity is a small, self-hosted service that runs *next to* your [Navi
 server does not carry: a live "now playing" for everyone, people you follow, reactions to what someone plays, a chat
 room, blocking, and joining someone's listening. Your library stays in Navidrome; nobody has to move anything.
 
-The [SoundEra](https://github.com/ennuiLife/SoundEra-releases) desktop player talks to it. Anyone can write another
+The [SoundEra](https://github.com/ennuiLife/SoundEra) desktop player talks to it. Anyone can write another
 client: the protocol is plain JSON over HTTPS plus one WebSocket (see the [API](#api)).
 
 It is free software ([AGPL-3.0](LICENSE)). It has no accounts of its own: **people sign in with the Navidrome login
