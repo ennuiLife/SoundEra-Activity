@@ -40,6 +40,7 @@ SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity
 | **Blocking** | Block someone: you stop seeing their presence, reactions and chat, they stop seeing yours, follows end, and listening along ends. They are not told. |
 | **Listen together** | Join someone who is playing: you get their song and position to start in step, they are told you joined, and you are let go when they stop. |
 | **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and SoundEra to match). |
+| **Mixes** | Off until a person switches it on. Their SoundEra sends what they listen to, and gets back songs the others like, for a daily playlist it makes itself (service 0.7.0). |
 
 What it does **not** do: stream or store music, scan libraries, or show a web page. It is only the social layer.
 
@@ -190,7 +191,7 @@ What the service **sees and keeps**:
 |---|---|
 | Sees, never keeps | Your Navidrome token and salt, once, at sign-in. |
 | Keeps in memory only | What each person plays now (forgotten after 90 seconds without an update, and on restart), who listens along with whom, parties and their invitations; your own devices (their names and what they play) and, for at most 30 seconds, a queue one of them hands to another. |
-| Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages and replies (2 days), reactions (as received), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). |
+| Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages and replies (2 days), reactions (as received), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). For people who share for mixes, also: the ids of the songs and artists they listened to, how often and which they starred, their lists of the last days and the id of the playlist made of them. Whoever runs the service can read these; switching sharing off deletes them. |
 | Never has | Passwords, your music library, file names, IP addresses in the database. |
 
 How it protects you:
@@ -198,9 +199,10 @@ How it protects you:
 - **No passwords, ever.** Logins are replayed to your own Navidrome and forgotten. Sessions are signed tokens
   (HMAC-SHA256) that expire after 12 hours. The signing key is created on first start in the data folder (owner-only)
   and is not part of this source code.
+- **Mixes** are opt-in. The others get song ids only, never who listened to them or how often, and nothing between people who blocked each other.
 - **Profile summaries** are limited (five entries, short names, no control characters) and removed when sharing is switched off.
 - **Rate limits** on wrong logins (per address and per user) and on chat; length limits and control-character checks on
-  every text; request bodies are capped at 16 KB; the WebSocket accepts nothing from clients.
+  every text; request bodies are capped at 16 KB (pictures, handed-over queues and listening for mixes have their own, larger caps); the WebSocket accepts nothing from clients.
 - **Opt-out and blocking** are immediate and two-way, and a blocked person is not told.
 - It runs as an unprivileged user, ideally behind HTTPS and a firewall that exposes only ports 80 and 443.
 - Reporting a weakness: see [SECURITY.md](SECURITY.md) (please use GitHub's private reporting, not a public issue).
@@ -291,6 +293,10 @@ are `{"error": "..."}` with a fitting status code.
 | `GET /devices`, `PUT/DELETE /devices/{id}` `{name, kind: "computer"\|"phone", now?}` | **Your own devices** (of the signed-in user only). A device tells about itself and is listed while it was heard of in the last 40 s; at most 10. |
 | `GET /devices/{id}/inbox?wait=25`, `POST /devices/{id}/inbox` | Wait for what is left for a device (`{command}` or null; 404 until the device told about itself), or leave a command: `{kind: "play", from, songs[], index, position_ms, playing}` (at most 200 songs) or `{kind: "pull", from}`. The answer waits (at most 6 s) until the device has the command: 404 if it is not online, receives nothing or a newer command takes its place. It is handed over once; a newer waiting request for a device ends the older one. |
 | `POST /devices/{id}/inbox/{ticket}` | With `confirm=true` on the waiting request, its answer holds a `ticket`, and the device confirms here before it acts: 204, or 410 when it is too late (the sender has been told it did not arrive; leave the command alone). Without the flag (apps from before this) picking up counts as receiving. |
+| `PUT /mixes/share` `{on}` | Since 0.7.0. Switch sharing for mixes on or off (off at first). Off deletes what was kept and answers `{playlists}`: the ids of the playlists to delete. |
+| `PUT /mixes/listening` `{date, songs: [{song, artist, plays, starred}]}` | What you listened to, at most 20,000 songs and 4 MB. 403 while sharing is off. `date` is your own `YYYY-MM-DD` (here and below: at most a day from the service's, else 400). |
+| `GET /mixes?date=` | `{share, listened, today: {songs, candidates, recent, playlist, written}}`. `listened` is the date of your last listening; `candidates` are up to 20 songs the other sharers like and you have not heard, made once a day; `recent` are the songs of your last 14 lists. `songs`, `playlist` and `written` can be `null`. |
+| `PUT /mixes/today` `{date, songs}`, `PUT /mixes/playlist` `{mix: "today", playlist, replaces?}`, `PUT /mixes/written` `{mix, date}` | So your devices agree: the first list saved for a date wins (at most 60 songs), the first playlist id stays unless `replaces` names it, and the date the playlist was last filled never goes back. |
 | `GET /ws?session=TOKEN` | WebSocket with live events (below). |
 
 Example, with a made-up user:
