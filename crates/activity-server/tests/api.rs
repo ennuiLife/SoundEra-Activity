@@ -883,3 +883,149 @@ async fn the_djs_state_reaches_waiting_members_and_old_apps_are_told_to_update()
     let (took, _) = tokio::join!(extra, futures_util::future::join_all(holders));
     assert!(took < std::time::Duration::from_secs(2), "the fifth request did not wait: {took:?}");
 }
+
+// ---- mixes ----
+
+/// The UTC date, `days` from today.
+fn day(days: i64) -> String {
+    let n = (activity_server::now_ms() / 86_400_000) as i64 + days;
+    let (mut y, mut left) = (1970, n);
+    let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    while left >= if leap(y) { 366 } else { 365 } {
+        left -= if leap(y) { 366 } else { 365 };
+        y += 1;
+    }
+    let months = [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut m = 0;
+    while left >= months[m] {
+        left -= months[m];
+        m += 1;
+    }
+    format!("{y:04}-{:02}-{:02}", m + 1, left + 1)
+}
+
+fn heard(songs: &[(&str, u32)]) -> Value {
+    json!(songs.iter().map(|(s, p)| json!({"song": s, "artist": "a", "plays": p, "starred": false})).collect::<Vec<_>>())
+}
+
+impl Service {
+    async fn put(&self, session: &str, path: &str, body: Value) -> reqwest::Response {
+        self.http.put(format!("{}/{path}", self.base)).bearer_auth(session).json(&body).send().await.unwrap()
+    }
+
+    async fn share_mixes(&self, session: &str, on: bool) -> Value {
+        let r = self.put(session, "mixes/share", json!({"on": on})).await;
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    async fn listen_to(&self, session: &str, songs: &[(&str, u32)]) -> reqwest::StatusCode {
+        self.put(session, "mixes/listening", json!({"date": day(0), "songs": heard(songs)})).await.status()
+    }
+
+    async fn mixes(&self, session: &str) -> Value {
+        let r = self.http.get(format!("{}/mixes?date={}", self.base, day(0))).bearer_auth(session).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    /// Signed in, sharing, and these plays sent.
+    async fn sharer(&self, user: &str, songs: &[(&str, u32)]) -> String {
+        let s = self.login(user).await;
+        self.share_mixes(&s, true).await;
+        assert_eq!(self.listen_to(&s, songs).await, 204);
+        s
+    }
+}
+
+#[tokio::test]
+async fn listening_is_refused_until_sharing_is_on() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    assert_eq!(s.listen_to(&a, &[("s1", 3)]).await, 403);
+    s.share_mixes(&a, true).await;
+    assert_eq!(s.listen_to(&a, &[("s1", 3)]).await, 204);
+    let seen = s.mixes(&a).await;
+    assert_eq!((seen["share"].clone(), seen["listened"].clone()), (json!(true), json!(day(0))));
+    let bob = s.mixes(&b).await;
+    assert_eq!((bob["share"].clone(), bob["listened"].clone(), bob["today"]["candidates"].clone()), (json!(false), Value::Null, json!([])));
+}
+
+#[tokio::test]
+async fn candidates_come_from_other_sharers_and_stay_for_the_day() {
+    let s = start().await;
+    let b = s.sharer("bob", &[("s2", 5)]).await;
+    s.login("cara").await;
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    assert_eq!(s.mixes(&a).await["today"]["candidates"], json!(["s2"]));
+    assert_eq!(s.listen_to(&b, &[("s2", 5), ("s3", 9)]).await, 204);
+    assert_eq!(s.mixes(&a).await["today"]["candidates"], json!(["s2"]));
+}
+
+#[tokio::test]
+async fn a_blocked_pair_gives_each_other_nothing() {
+    let s = start().await;
+    let b = s.sharer("bob", &[("s2", 5)]).await;
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    assert_eq!(s.put(&a, "blocks/bob", json!({})).await.status(), 204);
+    assert_eq!(s.mixes(&a).await["today"]["candidates"], json!([]));
+    assert_eq!(s.mixes(&b).await["today"]["candidates"], json!([]));
+}
+
+#[tokio::test]
+async fn the_first_list_and_the_first_playlist_win() {
+    let s = start().await;
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    let list = |songs: Value| s.put(&a, "mixes/today", json!({"date": day(0), "songs": songs}));
+    assert_eq!(list(json!(["x", "y"])).await.json::<Value>().await.unwrap()["songs"], json!(["x", "y"]));
+    assert_eq!(list(json!(["z"])).await.json::<Value>().await.unwrap()["songs"], json!(["x", "y"]));
+    let playlist = |body: Value| s.put(&a, "mixes/playlist", body);
+    assert_eq!(playlist(json!({"mix": "today", "playlist": "p1"})).await.json::<Value>().await.unwrap()["playlist"], "p1");
+    assert_eq!(playlist(json!({"mix": "today", "playlist": "p2"})).await.json::<Value>().await.unwrap()["playlist"], "p1");
+    assert_eq!(playlist(json!({"mix": "today", "playlist": "p2", "replaces": "other"})).await.json::<Value>().await.unwrap()["playlist"], "p1");
+    assert_eq!(playlist(json!({"mix": "today", "playlist": "p2", "replaces": "p1"})).await.json::<Value>().await.unwrap()["playlist"], "p2");
+    assert_eq!(s.put(&a, "mixes/written", json!({"mix": "today", "date": day(0)})).await.status(), 204);
+    let today = s.mixes(&a).await["today"].clone();
+    assert_eq!((today["songs"].clone(), today["playlist"].clone(), today["written"].clone()), (json!(["x", "y"]), json!("p2"), json!(day(0))));
+    // A device a day behind does not take the date back.
+    assert_eq!(s.put(&a, "mixes/written", json!({"mix": "today", "date": day(-1)})).await.status(), 204);
+    assert_eq!(s.mixes(&a).await["today"]["written"], json!(day(0)));
+}
+
+#[tokio::test]
+async fn the_last_two_weeks_are_told_as_recent() {
+    let s = start().await;
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    assert_eq!(s.put(&a, "mixes/today", json!({"date": day(-1), "songs": ["old"]})).await.status(), 200);
+    let today = s.mixes(&a).await["today"].clone();
+    assert_eq!((today["recent"].clone(), today["songs"].clone()), (json!(["old"]), Value::Null));
+}
+
+#[tokio::test]
+async fn switching_off_forgets_and_returns_the_playlists() {
+    let s = start().await;
+    let b = s.sharer("bob", &[("s2", 5)]).await;
+    assert_eq!(s.put(&b, "mixes/today", json!({"date": day(0), "songs": ["x"]})).await.status(), 200);
+    assert_eq!(s.put(&b, "mixes/playlist", json!({"mix": "today", "playlist": "p1"})).await.status(), 200);
+    assert_eq!(s.share_mixes(&b, false).await["playlists"], json!(["p1"]));
+    let after = s.mixes(&b).await;
+    assert_eq!((after["share"].clone(), after["listened"].clone(), after["today"]["songs"].clone(), after["today"]["playlist"].clone()), (json!(false), Value::Null, Value::Null, Value::Null));
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    assert_eq!(s.mixes(&a).await["today"]["candidates"], json!([]));
+}
+
+#[tokio::test]
+async fn a_far_date_or_a_long_list_is_refused() {
+    let s = start().await;
+    let a = s.sharer("alice", &[("s1", 5)]).await;
+    assert_eq!(s.http.get(format!("{}/mixes?date=2020-01-01", s.base)).bearer_auth(&a).send().await.unwrap().status(), 400);
+    assert_eq!(s.put(&a, "mixes/listening", json!({"date": "2020-01-01", "songs": []})).await.status(), 400);
+    assert_eq!(s.put(&a, "mixes/today", json!({"date": "2020-01-01", "songs": ["x"]})).await.status(), 400);
+    let many: Vec<String> = (0..61).map(|i| format!("s{i}")).collect();
+    assert_eq!(s.put(&a, "mixes/today", json!({"date": day(0), "songs": many})).await.status(), 400);
+    assert_eq!(s.put(&a, "mixes/playlist", json!({"mix": "else", "playlist": "p"})).await.status(), 400);
+    // A long listening history is not stopped by the small limit of the other calls.
+    let long: Vec<(String, u32)> = (0..5000).map(|i| (format!("song-{i}"), 2)).collect();
+    let long: Vec<(&str, u32)> = long.iter().map(|(s, p)| (s.as_str(), *p)).collect();
+    assert_eq!(s.listen_to(&a, &long).await, 204);
+}

@@ -6,7 +6,7 @@ pub mod navidrome;
 pub mod update;
 
 use activity_core::devices::{self, Command, Delivery, DeviceBoard, DeviceInfo};
-use activity_core::{PresenceBoard, PresenceUpdate, SessionKey};
+use activity_core::{mixes, PresenceBoard, PresenceUpdate, SessionKey};
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, ConnectInfo, DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -16,6 +16,7 @@ use axum::{
 };
 use config::Config;
 use navidrome::{Credentials, Verdict};
+use rand::{rngs::StdRng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -180,6 +181,12 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/devices/{id}", put(put_device).delete(delete_device))
         .route("/activity/v1/devices/{id}/inbox", get(read_inbox).post(leave_command).layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES)))
         .route("/activity/v1/devices/{id}/inbox/{ticket}", axum::routing::post(confirm_command))
+        .route("/activity/v1/mixes", get(get_mixes))
+        .route("/activity/v1/mixes/share", put(put_mix_share))
+        .route("/activity/v1/mixes/listening", put(put_listening).layer(DefaultBodyLimit::max(MAX_LISTENING_BYTES)))
+        .route("/activity/v1/mixes/today", put(put_today))
+        .route("/activity/v1/mixes/playlist", put(put_mix_playlist))
+        .route("/activity/v1/mixes/written", put(put_mix_written))
         .route("/activity/v1/health", get(health))
         .route("/activity/v1/ws", get(ws))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -1178,4 +1185,160 @@ async fn react_to_message(State(state): State<AppState>, headers: HeaderMap, axu
         Some(_) => Ok(StatusCode::NO_CONTENT),
         None => Err(ApiError(StatusCode::CONFLICT, "that message has enough different emoji")),
     }
+}
+
+// ---- Mixes. People who switch sharing on send what they listen to; from the others' comes the day's candidates.
+// The app makes the list and the playlist; the service keeps what the user's devices must agree on. ----
+
+const MAX_LISTENING_BYTES: usize = 4 * 1024 * 1024;
+const DAY_CANDIDATES: usize = 20;
+const MAX_DAY_SONGS: usize = 60;
+const TODAY: &str = "today";
+
+#[derive(Deserialize)]
+struct MixShare {
+    on: bool,
+}
+
+#[derive(Deserialize)]
+struct Listening {
+    date: String,
+    songs: Vec<mixes::Heard>,
+}
+
+#[derive(Deserialize)]
+struct MixDate {
+    date: String,
+}
+
+#[derive(Deserialize)]
+struct DayList {
+    date: String,
+    songs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MixPlaylist {
+    mix: String,
+    playlist: String,
+    replaces: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MixWritten {
+    mix: String,
+    date: String,
+}
+
+fn check_date(date: &str) -> ApiResult<()> {
+    if mixes::day_ok(date, now_ms()) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::BAD_REQUEST, "that date is not today"))
+    }
+}
+
+fn check_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> ApiResult<()> {
+    if ids.into_iter().all(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::BAD_REQUEST, "bad id"))
+    }
+}
+
+fn check_mix(mix: &str) -> ApiResult<()> {
+    if mix == TODAY {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::BAD_REQUEST, "no such mix"))
+    }
+}
+
+fn check_sharing(conn: &rusqlite::Connection, user: &str) -> ApiResult<()> {
+    if db::share_mixes(conn, user).map_err(internal)? {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "sharing for mixes is off"))
+    }
+}
+
+async fn put_mix_share(State(state): State<AppState>, headers: HeaderMap, Json(s): Json<MixShare>) -> ApiResult<Json<serde_json::Value>> {
+    let user = authed(&state, &headers)?;
+    let conn = state.db.lock().unwrap();
+    db::touch_user(&conn, &user, now_ms() / 1000).map_err(internal)?;
+    db::set_share_mixes(&conn, &user, s.on).map_err(internal)?;
+    let playlists = if s.on { Vec::new() } else { db::forget_mixes(&conn, &user).map_err(internal)? };
+    Ok(Json(serde_json::json!({ "playlists": playlists })))
+}
+
+async fn put_listening(State(state): State<AppState>, headers: HeaderMap, Json(l): Json<Listening>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    check_date(&l.date)?;
+    mixes::validate(&l.songs).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let songs = serde_json::to_string(&l.songs).map_err(internal)?;
+    let conn = state.db.lock().unwrap();
+    check_sharing(&conn, &user)?;
+    db::put_listening(&conn, &user, &l.date, &songs).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_mixes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<MixDate>) -> ApiResult<Json<serde_json::Value>> {
+    let user = authed(&state, &headers)?;
+    check_date(&q.date)?;
+    let heard = |json: &str| serde_json::from_str::<Vec<mixes::Heard>>(json).unwrap_or_default();
+    let conn = state.db.lock().unwrap();
+    let share = db::share_mixes(&conn, &user).map_err(internal)?;
+    let mine = db::listening(&conn, &user).map_err(internal)?;
+    let recent = db::recent_songs(&conn, &user, &q.date).map_err(internal)?;
+    let (mut candidates, songs) = db::day_list(&conn, &user, &q.date).map_err(internal)?;
+    // Made once, when this person's listening of today is in, and the same for every device after that.
+    if let (true, None, Some((listened, mine))) = (share, &candidates, &mine) {
+        if listened == &q.date {
+            let others: Vec<_> = db::others_listening(&conn, &user).map_err(internal)?.iter().map(|j| heard(j)).collect();
+            let picked = mixes::others_picks(&heard(mine), &others, &recent, DAY_CANDIDATES, &mut StdRng::from_entropy());
+            let json = serde_json::to_string(&picked).map_err(internal)?;
+            db::keep_day(&conn, &user, &q.date, Some(&json), None).map_err(internal)?;
+            candidates = Some(picked);
+        }
+    }
+    let (playlist, written) = db::mix_playlist(&conn, &user, TODAY).map_err(internal)?.map_or((None, None), |(p, w)| (Some(p), w));
+    Ok(Json(serde_json::json!({
+        "share": share,
+        "listened": mine.map(|m| m.0),
+        "today": { "songs": songs, "candidates": candidates.unwrap_or_default(), "recent": recent, "playlist": playlist, "written": written },
+    })))
+}
+
+async fn put_today(State(state): State<AppState>, headers: HeaderMap, Json(l): Json<DayList>) -> ApiResult<Json<serde_json::Value>> {
+    let user = authed(&state, &headers)?;
+    check_date(&l.date)?;
+    if l.songs.len() > MAX_DAY_SONGS {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "too many songs"));
+    }
+    check_ids(l.songs.iter().map(String::as_str))?;
+    let json = serde_json::to_string(&l.songs).map_err(internal)?;
+    let conn = state.db.lock().unwrap();
+    check_sharing(&conn, &user)?;
+    db::keep_day(&conn, &user, &l.date, None, Some(&json)).map_err(internal)?;
+    let songs = db::day_list(&conn, &user, &l.date).map_err(internal)?.1;
+    Ok(Json(serde_json::json!({ "songs": songs.unwrap_or_default() })))
+}
+
+async fn put_mix_playlist(State(state): State<AppState>, headers: HeaderMap, Json(p): Json<MixPlaylist>) -> ApiResult<Json<serde_json::Value>> {
+    let user = authed(&state, &headers)?;
+    check_mix(&p.mix)?;
+    check_ids([p.playlist.as_str()])?;
+    let conn = state.db.lock().unwrap();
+    check_sharing(&conn, &user)?;
+    db::put_mix_playlist(&conn, &user, &p.mix, &p.playlist, p.replaces.as_deref()).map_err(internal)?;
+    let stored = db::mix_playlist(&conn, &user, &p.mix).map_err(internal)?.map(|s| s.0);
+    Ok(Json(serde_json::json!({ "playlist": stored })))
+}
+
+async fn put_mix_written(State(state): State<AppState>, headers: HeaderMap, Json(w): Json<MixWritten>) -> ApiResult<StatusCode> {
+    let user = authed(&state, &headers)?;
+    check_mix(&w.mix)?;
+    check_date(&w.date)?;
+    db::mix_written(&state.db.lock().unwrap(), &user, &w.mix, &w.date).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }

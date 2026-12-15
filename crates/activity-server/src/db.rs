@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -61,8 +61,31 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             user TEXT PRIMARY KEY,
             summary TEXT NOT NULL,
             updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS listening (
+            user TEXT PRIMARY KEY,
+            date TEXT NOT NULL,
+            songs TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS day_lists (
+            user TEXT NOT NULL,
+            date TEXT NOT NULL,
+            candidates TEXT,
+            songs TEXT,
+            PRIMARY KEY (user, date)
+        );
+        CREATE TABLE IF NOT EXISTS mix_playlists (
+            user TEXT NOT NULL,
+            mix TEXT NOT NULL,
+            playlist TEXT NOT NULL,
+            written TEXT,
+            PRIMARY KEY (user, mix)
         );",
     )?;
+    let has_share_mixes: bool = conn.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'share_mixes'")?.exists([])?;
+    if !has_share_mixes {
+        conn.execute("ALTER TABLE users ADD COLUMN share_mixes INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     // Databases made before chat replies existed get the column (the table is the same otherwise).
     let has_reply: bool = conn.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'reply_to'")?.exists([])?;
     if !has_reply {
@@ -322,4 +345,102 @@ pub fn get_avatar(conn: &Connection, user: &str) -> rusqlite::Result<Option<(Vec
 
 pub fn delete_avatar(conn: &Connection, user: &str) -> rusqlite::Result<bool> {
     Ok(conn.execute("DELETE FROM avatars WHERE user = ?1", params![user])? > 0)
+}
+
+// ---- mixes: what people who share have listened to, each one's list of the day, and the playlists made of them ----
+
+/// How many day lists are kept for each person; the newest 14 before today are not suggested again.
+const DAY_LISTS_KEPT: u32 = 20;
+
+fn list(json: Option<String>) -> Vec<String> {
+    json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+}
+
+pub fn share_mixes(conn: &Connection, user: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT share_mixes FROM users WHERE name = ?1", params![user], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) != 0)
+}
+
+pub fn set_share_mixes(conn: &Connection, user: &str, on: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE users SET share_mixes = ?2 WHERE name = ?1", params![user, on as i64])?;
+    Ok(())
+}
+
+/// Delete everything kept for this person's mixes; the playlists that were recorded are returned, so they can be deleted.
+pub fn forget_mixes(conn: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
+    let playlists = conn.prepare("SELECT playlist FROM mix_playlists WHERE user = ?1")?.query_map(params![user], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    for table in ["listening", "day_lists", "mix_playlists"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE user = ?1"), params![user])?;
+    }
+    Ok(playlists)
+}
+
+pub fn put_listening(conn: &Connection, user: &str, date: &str, songs_json: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO listening (user, date, songs) VALUES (?1, ?2, ?3) ON CONFLICT(user) DO UPDATE SET date = ?2, songs = ?3", params![user, date, songs_json])?;
+    Ok(())
+}
+
+/// The date and the songs this person last sent.
+pub fn listening(conn: &Connection, user: &str) -> rusqlite::Result<Option<(String, String)>> {
+    conn.query_row("SELECT date, songs FROM listening WHERE user = ?1", params![user], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+}
+
+/// What the others who share have listened to, leaving out anyone blocked by this person or who blocked them.
+pub fn others_listening(conn: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT l.songs FROM listening l JOIN users u ON u.name = l.user
+         WHERE u.share_mixes = 1 AND u.name != ?1
+           AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker = ?1 AND b.blocked = u.name) OR (b.blocker = u.name AND b.blocked = ?1))
+         ORDER BY u.name",
+    )?
+    .query_map(params![user], |r| r.get(0))?
+    .collect()
+}
+
+/// The songs of the last 14 lists before `date`.
+pub fn recent_songs(conn: &Connection, user: &str, date: &str) -> rusqlite::Result<Vec<String>> {
+    let lists = conn
+        .prepare("SELECT songs FROM day_lists WHERE user = ?1 AND date < ?2 AND songs IS NOT NULL ORDER BY date DESC LIMIT 14")?
+        .query_map(params![user, date], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(lists.into_iter().flat_map(|j| list(Some(j))).collect())
+}
+
+/// The day's candidates (`None` until they are made) and list (`None` until one is saved).
+pub type Day = (Option<Vec<String>>, Option<Vec<String>>);
+
+pub fn day_list(conn: &Connection, user: &str, date: &str) -> rusqlite::Result<Day> {
+    let row = conn.query_row("SELECT candidates, songs FROM day_lists WHERE user = ?1 AND date = ?2", params![user, date], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).optional()?;
+    let (candidates, songs) = row.unwrap_or_default();
+    Ok((candidates.map(|j| list(Some(j))), songs.map(|j| list(Some(j)))))
+}
+
+/// Keep what is not there yet for that date: the first candidates and the first list stay.
+pub fn keep_day(conn: &Connection, user: &str, date: &str, candidates: Option<&str>, songs: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO day_lists (user, date, candidates, songs) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(user, date) DO UPDATE SET candidates = COALESCE(candidates, ?3), songs = COALESCE(songs, ?4)",
+        params![user, date, candidates, songs],
+    )?;
+    conn.execute("DELETE FROM day_lists WHERE user = ?1 AND date NOT IN (SELECT date FROM day_lists WHERE user = ?1 ORDER BY date DESC LIMIT ?2)", params![user, DAY_LISTS_KEPT])?;
+    Ok(())
+}
+
+/// The recorded playlist of a mix and the date it was last written.
+pub fn mix_playlist(conn: &Connection, user: &str, mix: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    conn.query_row("SELECT playlist, written FROM mix_playlists WHERE user = ?1 AND mix = ?2", params![user, mix], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+}
+
+/// Record a mix's playlist: the first one stays, unless `replaces` names it. The new one has not been written yet.
+pub fn put_mix_playlist(conn: &Connection, user: &str, mix: &str, playlist: &str, replaces: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR IGNORE INTO mix_playlists (user, mix, playlist) VALUES (?1, ?2, ?3)", params![user, mix, playlist])?;
+    if let Some(old) = replaces {
+        conn.execute("UPDATE mix_playlists SET playlist = ?3, written = NULL WHERE user = ?1 AND mix = ?2 AND playlist = ?4", params![user, mix, playlist, old])?;
+    }
+    Ok(())
+}
+
+/// Note that the playlist holds the list of `date`; an earlier date does not take it back.
+pub fn mix_written(conn: &Connection, user: &str, mix: &str, date: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE mix_playlists SET written = ?3 WHERE user = ?1 AND mix = ?2 AND (written IS NULL OR written < ?3)", params![user, mix, date])?;
+    Ok(())
 }

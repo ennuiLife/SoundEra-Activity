@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "activity-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -15,13 +15,14 @@ dependencies = [
 
 [[package]]
 name = "activity-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "activity-core",
  "axum",
  "futures-util",
  "image",
  "minisign-verify",
+ "rand 0.8.8",
  "reqwest",
  "rusqlite",
  "serde",
